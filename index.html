@@ -12,7 +12,9 @@
 <header class="top">
   <div class="brand"><span class="logo" aria-hidden="true">🎙️</span><div><strong>GlobalVoice</strong><small>for Pi · codename PiVoice</small></div></div>
   <button id="authBtn" class="btn ghost">Sign in with Pi</button>
+  <button id="piSignInBtn" class="btn ghost" title="Sign in with your Pi account on the web (outside Pi Browser)">Sign in with Pi (web)</button>
 </header>
+<p id="piSignInStatus" role="status" hidden style="text-align:center;margin:8px 16px 0"></p>
 
 <div class="banner">🛡️ We will <strong>NEVER</strong> ask your passphrase, password or OTP. No voice cloning. No impersonation. Your voice, your consent, your Pi.</div>
 
@@ -111,6 +113,7 @@
   <p class="muted">Not affiliated with Pi Network. Pi is a trademark of its owner; this app name follows Pi trademark guidance ("App_Name for Pi").</p>
 </footer>
 <script src="logic.js"></script>
+<script src="pi-signin.js"></script>
 <script src="app.js"></script>
 </body>
 </html>
