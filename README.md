@@ -7,6 +7,8 @@ Built by **Isaac Ochagwu Ijachi** (@9JA360).
 
 Repository: https://github.com/OCHAGWU-001/globalvoice
 
+**Live app:** https://globalvoice-ten.vercel.app (deployed 20 Dec 2026, Vercel Hobby; demo mode labelled outside Pi Browser)
+
 ## Why
 AI speech models barely hear Pidgin (~80M speakers, 12.5 validated open hours), Hausa, Yorùbá, Igbo and thousands of languages. Pi's 60M+ KYC-verified Pioneers in 200+ countries are the verified speaker network voice AI lacks. GlobalVoice lets AI builders fund consented datasets and pays Pioneers in Pi per approved clip.
 
@@ -30,7 +32,7 @@ See [RESEARCH.md](RESEARCH.md) for sources and decisions.
 npm test          # node --test, logic + consent/safety rules
 npm start         # static preview on :8000 (demo mode)
 ```
-Deploy: Vercel Hobby (vercel.json + serverless `api/` ready), domain must not start with "pi" (e.g. globalvoice.vercel.app). Env vars: `PI_API_KEY`, `ADMIN_SECRET` — hosting env only, never committed. Add Developer Portal `validation-key.txt`, set `sandbox:false` for production.
+Deploy: Vercel Hobby (vercel.json + serverless `api/` ready), domain must not start with "pi" (globalvoice-ten.vercel.app). Env vars: `PI_API_KEY`, `ADMIN_SECRET` — hosting env only, never committed. Add Developer Portal `validation-key.txt`, set `sandbox:false` for production.
 
 ## Structure
 `index.html` UI · `app.js` flows + Pi SDK · `logic.js` pure rules (tested) · `api/` Pi Platform serverless · `privacy.html`/`terms.html` · `SUBMISSION.md` pitch + demo script
