@@ -126,11 +126,12 @@
     }catch(err){ $('reqMsg').textContent = 'Payment error: '+err.message; }
   };
 
+  if(L.isSandboxHost(location.hostname, location.search)){document.title='[TESTNET] '+document.title;const b=document.createElement('div');b.textContent='🧪 Pi Testnet staging — free test Pi only, no real Pi moves here.';b.style.cssText='background:#7c3aed;color:#fff;text-align:center;padding:8px;font-weight:700';document.body.prepend(b);}
   // Pi auth
   $('authBtn').onclick = async () => {
     if (!window.Pi){ $('modeNote').textContent='Open this app inside Pi Browser to sign in with Pi. Demo mode: no real Pi moves.'; return; }
     try{
-      window.Pi.init({version:'2.0', sandbox: location.hostname.includes('sandbox')});
+      window.Pi.init({version:'2.0', sandbox: L.isSandboxHost(location.hostname, location.search)});
       const auth = await window.Pi.authenticate(['username','payments'], p=>console.log('incomplete payment',p));
       const r = await fetch('/api/verify',{method:'POST',headers:{Authorization:'Bearer '+auth.accessToken}});
       const me = await r.json();
