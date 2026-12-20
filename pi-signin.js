@@ -27,8 +27,14 @@
   // CONFIG - the ONLY place to paste the public Pi Sign-In client ID.
   // ------------------------------------------------------------------
   var PI_SIGNIN_CONFIG = {
-    // Public OAuth Client ID from Pi Developer Console (Pi Sign-In enabled).
+    // Public OAuth Client IDs from Pi Developer Console (Pi Sign-In enabled).
+    // Mainnet is the default everywhere except the exact Testnet sandbox
+    // hostname below, whose registered redirect URI is
+    // https://globalvoice-sandbox.vercel.app/signin/callback.html
     clientId: '9FMerFQ9CYr73dmrGNLNZwq48GxjTu4TzW5w3GXg4To',
+    mainnetClientId: '9FMerFQ9CYr73dmrGNLNZwq48GxjTu4TzW5w3GXg4To',
+    testnetClientId: 'iX4wCFXnxfY1Pf44lzSbrqS1L1YsDLlYkjvt_7Sbxno',
+    testnetHostname: 'globalvoice-sandbox.vercel.app',
     authorizeUrl: 'https://accounts.pinet.com/oauth/authorize',
     meUrl: 'https://api.minepi.com/v2/me',
     scope: 'username',
@@ -36,6 +42,22 @@
     // exactly (scheme + host + this path).
     redirectPath: '/signin/callback.html'
   };
+
+  // Testnet client ID is used ONLY on the exact sandbox hostname.
+  // Production (globalvoice-ten.vercel.app), PiNet and every other host
+  // keep the Mainnet client ID.
+  function resolveClientId(hostname) {
+    return String(hostname || '').toLowerCase() === PI_SIGNIN_CONFIG.testnetHostname
+      ? PI_SIGNIN_CONFIG.testnetClientId
+      : PI_SIGNIN_CONFIG.mainnetClientId;
+  }
+
+  function configForHostname(hostname) {
+    var config = {};
+    for (var key in PI_SIGNIN_CONFIG) config[key] = PI_SIGNIN_CONFIG[key];
+    config.clientId = resolveClientId(hostname);
+    return config;
+  }
 
   var STATE_KEY = 'piSigninState';
   var USERNAME_KEY = 'piSigninUsername';
@@ -84,14 +106,15 @@
   }
 
   function startPiSignIn() {
-    if (isPlaceholderClientId(PI_SIGNIN_CONFIG.clientId)) {
+    var config = configForHostname(root.location && root.location.hostname);
+    if (isPlaceholderClientId(config.clientId)) {
       // Client ID not supplied yet: do not send the user to a broken
       // OAuth page. Tell them plainly instead.
       return { ok: false, reason: 'not-configured' };
     }
     var state = generateState();
     try { root.sessionStorage.setItem(STATE_KEY, state); } catch (e) { /* private mode */ }
-    root.location.assign(buildAuthorizeUrl(PI_SIGNIN_CONFIG, root.location.origin, state));
+    root.location.assign(buildAuthorizeUrl(config, root.location.origin, state));
     return { ok: true };
   }
 
@@ -172,6 +195,8 @@
 
   var api = {
     config: PI_SIGNIN_CONFIG,
+    resolveClientId: resolveClientId,
+    configForHostname: configForHostname,
     isPlaceholderClientId: isPlaceholderClientId,
     generateState: generateState,
     buildAuthorizeUrl: buildAuthorizeUrl,

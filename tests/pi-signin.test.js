@@ -9,6 +9,34 @@ test('public client ID is configured (not a placeholder)', () => {
   assert.equal(PiSignIn.isPlaceholderClientId(''), true);
 });
 
+test('Testnet client ID only on exact sandbox hostname, Mainnet preserved elsewhere', () => {
+  assert.equal(PiSignIn.resolveClientId('globalvoice-sandbox.vercel.app'),
+    'iX4wCFXnxfY1Pf44lzSbrqS1L1YsDLlYkjvt_7Sbxno');
+  assert.equal(PiSignIn.resolveClientId('GLOBALVOICE-SANDBOX.VERCEL.APP'),
+    'iX4wCFXnxfY1Pf44lzSbrqS1L1YsDLlYkjvt_7Sbxno');
+  // Production / Mainnet hosts keep the original Mainnet client ID.
+  for (const host of ['globalvoice-ten.vercel.app', 'globalvoiceforpi1480.pinet.com',
+    'globalvoiceforpi3410.pinet.com', 'localhost', '', undefined,
+    'evil-globalvoice-sandbox.vercel.app', 'globalvoice-sandbox.vercel.app.evil.com']) {
+    assert.equal(PiSignIn.resolveClientId(host),
+      '9FMerFQ9CYr73dmrGNLNZwq48GxjTu4TzW5w3GXg4To', String(host));
+  }
+  const sandboxUrl = new URL(PiSignIn.buildAuthorizeUrl(
+    PiSignIn.configForHostname('globalvoice-sandbox.vercel.app'),
+    'https://globalvoice-sandbox.vercel.app', 'state123'));
+  assert.equal(sandboxUrl.searchParams.get('client_id'),
+    'iX4wCFXnxfY1Pf44lzSbrqS1L1YsDLlYkjvt_7Sbxno');
+  assert.equal(sandboxUrl.searchParams.get('redirect_uri'),
+    'https://globalvoice-sandbox.vercel.app/signin/callback.html');
+  const prodUrl = new URL(PiSignIn.buildAuthorizeUrl(
+    PiSignIn.configForHostname('globalvoice-ten.vercel.app'),
+    'https://globalvoice-ten.vercel.app', 'state123'));
+  assert.equal(prodUrl.searchParams.get('client_id'),
+    '9FMerFQ9CYr73dmrGNLNZwq48GxjTu4TzW5w3GXg4To');
+  assert.equal(prodUrl.searchParams.get('redirect_uri'),
+    'https://globalvoice-ten.vercel.app/signin/callback.html');
+});
+
 test('authorize URL follows the official implicit flow', () => {
   const url = new URL(PiSignIn.buildAuthorizeUrl(
     { ...PiSignIn.config, clientId: 'test-client' },
