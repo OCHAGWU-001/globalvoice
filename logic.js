@@ -1,0 +1,81 @@
+(function (root, factory) {
+  const api = factory();
+  if (typeof module !== 'undefined' && module.exports) module.exports = api;
+  root.GlobalVoiceLogic = api;
+})(typeof self !== 'undefined' ? self : this, function () {
+  const LANGUAGES = ['Nigerian Pidgin','Hausa','Yorùbá','Igbo','Swahili','Tagalog','Bengali','Urdu','Amharic','Twi','Wolof','Quechua','Bahasa Indonesia','Vietnamese'];
+  const TASK_TYPES = ['Read a sentence','Describe a scene','Everyday chat','Numbers & dates','Market & prices','Code-switching'];
+  const CONSENT_TIERS = {
+    asr: 'Speech-recognition training',
+    eval: 'Model evaluation only',
+    research: 'Language research'
+  };
+  // Hard blocks: impersonation/cloning and scams are never allowed tasks.
+  const BANNED = ['clone','cloning','impersonate','impersonation','celebrity voice','deepfake','voice replica','sound like','seed phrase','passphrase','password','otp','gambling','casino','adult','porn','fake review','buy followers'];
+  const FEE_RATE = 0.05;
+  function clean(s){return String(s||'').trim();}
+  function filterTasks(tasks, f={}) {
+    const q = clean(f.query).toLowerCase();
+    return tasks.filter(t =>
+      (!f.language || f.language==='All languages' || t.language===f.language) &&
+      (!f.type || f.type==='All types' || t.type===f.type) &&
+      (!f.status || f.status==='All' || t.status===f.status) &&
+      (!q || [t.title,t.prompt,t.language,t.type,t.region].join(' ').toLowerCase().includes(q))
+    );
+  }
+  function safetyCheck(text) {
+    const t = clean(text).toLowerCase();
+    const hit = BANNED.find(w => t.includes(w));
+    return hit ? {ok:false, reason:`Blocked: "${hit}". GlobalVoice never allows impersonation, voice cloning, or scams.`} : {ok:true};
+  }
+  // Consent must be explicit, specific and recorded. No pre-ticked boxes.
+  function validateConsent(c={}) {
+    const errors=[];
+    if (!c.age18) errors.push('You must confirm you are 18 or older.');
+    if (!c.ownVoice) errors.push('You must confirm this is your own voice.');
+    if (!c.noCloningUnderstood) errors.push('You must confirm you understand: no voice cloning or impersonation is allowed.');
+    if (!c.deletionUnderstood) errors.push('You must confirm you understand your deletion/withdrawal rights.');
+    if (!CONSENT_TIERS[c.tier]) errors.push('Choose one consent purpose: ASR training, evaluation only, or language research.');
+    return {ok: errors.length===0, errors};
+  }
+  function validateSample(s={}) {
+    const errors=[];
+    if (!LANGUAGES.includes(s.language)) errors.push('Choose a valid language.');
+    if (!TASK_TYPES.includes(s.type)) errors.push('Choose a valid task type.');
+    const secs = Number(s.seconds);
+    if (!Number.isFinite(secs) || secs < 3 || secs > 120) errors.push('Sample must be 3–120 seconds.');
+    const consent = validateConsent(s.consent);
+    if (!consent.ok) errors.push(...consent.errors);
+    return {ok: errors.length===0, errors};
+  }
+  function validateRequest(r={}) {
+    const errors=[];
+    if (clean(r.title).length < 8) errors.push('Title needs at least 8 characters.');
+    if (clean(r.description).length < 30) errors.push('Describe the dataset need in at least 30 characters.');
+    if (!LANGUAGES.includes(r.language)) errors.push('Choose a valid language.');
+    if (!TASK_TYPES.includes(r.type)) errors.push('Choose a valid task type.');
+    if (!CONSENT_TIERS[r.tier]) errors.push('Choose a consent purpose tier.');
+    const clips = Number(r.clips), pay = Number(r.payPerClip);
+    if (!Number.isInteger(clips) || clips < 10 || clips > 100000) errors.push('Clips must be 10–100,000.');
+    if (!Number.isFinite(pay) || pay < 0.01 || pay > 100) errors.push('Pay per clip must be 0.01–100 Pi.');
+    if (!r.noIdentify) errors.push('You must agree never to identify speakers or build voiceprints.');
+    if (!r.noCloning) errors.push('You must agree: no voice cloning or impersonation use.');
+    const s = safetyCheck(`${r.title} ${r.description}`);
+    if (!s.ok) errors.push(s.reason);
+    return {ok: errors.length===0, errors};
+  }
+  function datasetCost(clips, payPerClip){
+    const total = Number(clips)*Number(payPerClip);
+    return Math.round((total + total*FEE_RATE)*10000)/10000;
+  }
+  function contributorPayout(payPerClip){ return Math.round(Number(payPerClip)*10000)/10000; }
+  function reputation(approved, ratingSum, ratingCount) {
+    const avg = ratingCount ? ratingSum/ratingCount : 0;
+    const score = Math.min(100, Math.round(approved*2 + avg*12));
+    const level = score>=80?'Trusted Voice':score>=55?'Rising Voice':score>=30?'Verified Starter':'New Pioneer';
+    return {score, average: Math.round(avg*10)/10, level};
+  }
+  const TRANSITIONS = {open:['recorded','cancelled'], recorded:['in_review','open'], in_review:['approved','rejected'], approved:['paid'], paid:[], rejected:['open'], cancelled:[]};
+  function canTransition(from,to){ return (TRANSITIONS[from]||[]).includes(to); }
+  return {LANGUAGES,TASK_TYPES,CONSENT_TIERS,BANNED,FEE_RATE,filterTasks,safetyCheck,validateConsent,validateSample,validateRequest,datasetCost,contributorPayout,reputation,canTransition};
+});

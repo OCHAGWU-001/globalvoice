@@ -1,0 +1,116 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>GlobalVoice for Pi — Your language. Your voice. Paid in Pi.</title>
+<meta name="description" content="Consented voice & language data marketplace. Pioneers record short samples in Pidgin, Hausa, Yorùbá, Swahili and more, and get paid in Pi. No cloning. No impersonation.">
+<link rel="stylesheet" href="styles.css">
+<script src="https://sdk.minepi.com/pi-sdk.js"></script>
+</head>
+<body>
+<header class="top">
+  <div class="brand"><span class="logo" aria-hidden="true">🎙️</span><div><strong>GlobalVoice</strong><small>for Pi · codename PiVoice</small></div></div>
+  <button id="authBtn" class="btn ghost">Sign in with Pi</button>
+</header>
+
+<div class="banner">🛡️ We will <strong>NEVER</strong> ask your passphrase, password or OTP. No voice cloning. No impersonation. Your voice, your consent, your Pi.</div>
+
+<section class="hero">
+  <div class="wave" aria-hidden="true"><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span></div>
+  <h1>AI can't hear most of humanity.<br><em>Your voice fixes that.</em></h1>
+  <p>Record a short sample in <strong>Pidgin, Hausa, Yorùbá, Igbo, Swahili, Tagalog</strong> and more. AI builders get consented, verified speech data. You get <strong>paid in Pi</strong>.</p>
+  <div class="cta"><a class="btn primary" href="#board">🎙️ Record &amp; earn Pi</a><a class="btn" href="#request">Request a dataset</a></div>
+  <p class="muted" id="modeNote">Demo mode outside Pi Browser — sample tasks are labelled DEMO, no real Pi moves.</p>
+</section>
+
+<section class="how">
+  <div><b>1 · Consent first</b><p>Plain-language consent before the mic opens. You choose the purpose. No pre-ticked boxes.</p></div>
+  <div><b>2 · Record 20 seconds</b><p>Read, chat, count, haggle — natural speech in your language, code-switching welcome.</p></div>
+  <div><b>3 · Get paid in Pi</b><p>Approved clips are paid to your Pi wallet. Withdraw or delete your samples anytime.</p></div>
+</section>
+
+<main id="board">
+  <h2>Voice tasks</h2>
+  <div class="filters">
+    <input id="q" type="search" placeholder="Search language, place, task…" aria-label="Search tasks">
+    <select id="fLang" aria-label="Language"></select>
+    <select id="fType" aria-label="Task type"></select>
+  </div>
+  <div id="tasks" class="grid"></div>
+</main>
+
+<section id="record" class="panel" hidden>
+  <h2 id="recTitle">Record your sample</h2>
+  <p class="prompt" id="recPrompt"></p>
+  <fieldset class="consent">
+    <legend>Your consent — read carefully, tick each box yourself</legend>
+    <label><input type="checkbox" id="cAge"> I am 18 or older.</label>
+    <label><input type="checkbox" id="cOwn"> This is my own voice, recorded by me.</label>
+    <label><input type="checkbox" id="cNoClone"> I understand: <strong>no voice cloning or impersonation</strong> is allowed with my sample.</label>
+    <label><input type="checkbox" id="cDelete"> I understand I can <strong>withdraw/delete</strong> my samples anytime; they leave future dataset releases.</label>
+    <label>Purpose I agree to:
+      <select id="cTier">
+        <option value="">Choose one purpose…</option>
+        <option value="asr">Speech-recognition training</option>
+        <option value="eval">Model evaluation only</option>
+        <option value="research">Language research</option>
+      </select>
+    </label>
+  </fieldset>
+  <div class="recrow">
+    <button id="recBtn" class="btn primary">● Start recording</button>
+    <span id="recTime" aria-live="polite"></span>
+    <label class="btn">Upload audio instead<input id="upload" type="file" accept="audio/*" hidden></label>
+  </div>
+  <audio id="playback" controls hidden></audio>
+  <button id="submitSample" class="btn primary" disabled>Submit sample for review</button>
+  <p id="recMsg" class="muted" aria-live="polite"></p>
+</section>
+
+<section id="request" class="panel">
+  <h2>Request a dataset</h2>
+  <p class="muted">For AI builders &amp; researchers: consented, KYC-verified speakers, provenance on every clip. You must promise: never identify speakers, never build voiceprints, never clone or impersonate.</p>
+  <form id="reqForm">
+    <input name="title" placeholder="Dataset title (e.g. Nigerian Pidgin everyday speech)" required>
+    <textarea name="description" placeholder="What speech do you need, and exactly how will it be used?" required></textarea>
+    <div class="row"><select name="language" id="rLang"></select><select name="type" id="rType"></select></div>
+    <div class="row">
+      <select name="tier"><option value="">Consent purpose…</option><option value="asr">Speech-recognition training</option><option value="eval">Model evaluation only</option><option value="research">Language research</option></select>
+      <input name="clips" type="number" min="10" max="100000" value="1000" aria-label="Number of clips">
+      <input name="payPerClip" type="number" step="0.01" min="0.01" max="100" value="0.2" aria-label="Pi per clip">
+    </div>
+    <label><input type="checkbox" name="noIdentify"> We will never identify speakers or build voiceprints.</label>
+    <label><input type="checkbox" name="noCloning"> We will never clone or impersonate any voice.</label>
+    <p id="costNote" class="muted"></p>
+    <button class="btn primary" type="submit">Fund dataset with Pi</button>
+    <p id="reqMsg" class="muted" aria-live="polite"></p>
+  </form>
+</section>
+
+<section class="panel" id="profile">
+  <h2>Your voice profile</h2>
+  <p id="profileText">Sign in with Pi to see your approved clips, reputation and Pi earnings. Demo profile: <strong>New Pioneer</strong> · 0 approved clips · 0 Pi earned.</p>
+  <p class="muted">Reputation grows with approved clips and ratings: New Pioneer → Verified Starter → Rising Voice → Trusted Voice.</p>
+</section>
+
+<section class="panel safety">
+  <h2>Safety &amp; your rights</h2>
+  <ul>
+    <li><strong>No cloning, no impersonation — ever.</strong> Requests for another person's voice are blocked.</li>
+    <li><strong>Purpose-limited:</strong> your sample is used only for the purpose you ticked.</li>
+    <li><strong>Delete anytime:</strong> withdrawn samples leave all future dataset releases.</li>
+    <li><strong>Anonymous in datasets:</strong> hashed contributor ID, never your Pi username.</li>
+    <li><strong>18+ only</strong>, own voice only, spoken consent recorded with each sample.</li>
+  </ul>
+</section>
+
+<footer>
+  <p>Built by <strong>Isaac Ochagwu Ijachi</strong> · GlobalVoice for Pi · Pi Next Hackathon</p>
+  <p><a href="privacy.html">Privacy</a> · <a href="terms.html">Terms</a></p>
+  <p class="muted">Not affiliated with Pi Network. Pi is a trademark of its owner; this app name follows Pi trademark guidance ("App_Name for Pi").</p>
+</footer>
+<script src="logic.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

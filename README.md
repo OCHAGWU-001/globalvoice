@@ -1,0 +1,36 @@
+# GlobalVoice for Pi 🎙️
+**Your language. Your voice. Paid in Pi.**
+
+Consented voice & language data marketplace for the Pi Next Hackathon (200,000 USDT, deadline 5 Jan 2027 23:59 PST). Codename PiVoice; public name follows Pi trademark guidance ("App_Name for Pi").
+
+Built by **Isaac Ochagwu Ijachi** (@9JA360).
+
+Repository: https://github.com/OCHAGWU-001/globalvoice
+
+## Why
+AI speech models barely hear Pidgin (~80M speakers, 12.5 validated open hours), Hausa, Yorùbá, Igbo and thousands of languages. Pi's 60M+ KYC-verified Pioneers in 200+ countries are the verified speaker network voice AI lacks. GlobalVoice lets AI builders fund consented datasets and pays Pioneers in Pi per approved clip.
+
+## Consent-first, anti-deepfake by design
+- Explicit per-sample consent, purpose tiers (ASR training / evaluation only / language research), no pre-ticked boxes
+- **No voice cloning, no impersonation — ever** (blocked in validation, buyer contract terms)
+- 18+, own voice only, deletion/withdrawal rights, hashed IDs in datasets, buyers barred from identifying speakers/voiceprints
+- Never asks passphrase/password/OTP; DEMO data labelled
+
+See [RESEARCH.md](RESEARCH.md) for sources and decisions.
+
+## Features
+- Language/task board (14 languages, 6 task types, search + filters), 8 DEMO seed tasks
+- Record in browser (MediaRecorder) + upload fallback, playback, consent flow before mic
+- Request-a-dataset form with buyer promises, cost = clips × pay + 5% fee
+- Contributor reputation (New Pioneer → Trusted Voice)
+- Pi SDK auth (`username`,`payments`), U2A dataset funding with server approve/complete, A2U clip payout (admin-guarded), labelled demo mode outside Pi Browser
+
+## Run / test
+```bash
+npm test          # node --test, logic + consent/safety rules
+npm start         # static preview on :8000 (demo mode)
+```
+Deploy: Vercel Hobby (vercel.json + serverless `api/` ready), domain must not start with "pi" (e.g. globalvoice.vercel.app). Env vars: `PI_API_KEY`, `ADMIN_SECRET` — hosting env only, never committed. Add Developer Portal `validation-key.txt`, set `sandbox:false` for production.
+
+## Structure
+`index.html` UI · `app.js` flows + Pi SDK · `logic.js` pure rules (tested) · `api/` Pi Platform serverless · `privacy.html`/`terms.html` · `SUBMISSION.md` pitch + demo script
