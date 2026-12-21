@@ -139,8 +139,7 @@ function makeAdminStatusHandler(config, depsOverride) {
         adminSecretConfigured: Boolean(env.ADMIN_SECRET),
         piApiKeyConfigured: Boolean(env.PI_API_KEY),
         alertWebhookConfigured: Boolean(String(env.ADMIN_ALERT_WEBHOOK_URL || '').trim()),
-        upstashStoreConfigured: Boolean(String(env.UPSTASH_REDIS_REST_URL || '').trim() &&
-          String(env.UPSTASH_REDIS_REST_TOKEN || '').trim()),
+        upstashStoreConfigured: require('./_store').storeConfigured(env),
       },
       store: { configured: false, provider: null, code: 'store_not_configured' },
       queue: { configured: false, counts: null, pendingAmountPi: null, code: 'store_not_configured' },

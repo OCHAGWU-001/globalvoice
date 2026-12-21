@@ -5,7 +5,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
-const { createStore } = require('../api/_store');
+const { createStore, storeConfigured } = require('../api/_store');
 const queue = require('../api/_queue');
 const records = require('../api/_records');
 const { makeRefundHandler } = require('../api/_refund');
@@ -487,10 +487,14 @@ test('client + docs + env: endpoints wired, metadata-only, exact Upstash setup',
   const envExample = fs.readFileSync(path.join(root, '.env.example'), 'utf8');
   assert.match(envExample, /^UPSTASH_REDIS_REST_URL=(\s|#)/m);
   assert.match(envExample, /^UPSTASH_REDIS_REST_TOKEN=(\s|#)/m);
+  assert.match(envExample, /KV_REST_API_URL/);
+  assert.match(envExample, /KV_REST_API_TOKEN/);
   assert.match(envExample, /separate Upstash databases/);
   for (const f of ['README.md', 'SUBMISSION.md']) {
     const s = fs.readFileSync(path.join(root, f), 'utf8');
     assert.match(s, /UPSTASH_REDIS_REST_URL/);
+    assert.match(s, /KV_REST_API_URL/);
+    assert.match(s, /KV_REST_API_TOKEN/);
     assert.match(s, /globalvoice-mainnet/);
     assert.match(s, /globalvoice-testnet/);
     assert.match(s, /Production.*Mainnet|separate.*databases/i);
@@ -518,4 +522,24 @@ test('direct admin payout also writes queue record (blocked, uid server-only)', 
   assert.doesNotMatch(JSON.stringify(res.body), /uid-secret/);
   const counts = await queue.queueCounts(store);
   assert.deepEqual(counts.counts, { total: 1, pending: 0, blocked: 1, sent: 0 });
+});
+
+test('store accepts KV_REST_API_* aliases (Vercel Marketplace), UPSTASH_* wins, mixed pair works', async () => {
+  const kvEnv = { KV_REST_API_URL: 'https://fake-kv.example.invalid', KV_REST_API_TOKEN: 'test-token', PI_NETWORK: 'testnet' };
+  assert.equal(storeConfigured(kvEnv), true);
+  assert.equal(storeConfigured({ KV_REST_API_URL: 'https://fake-kv.example.invalid' }), false);
+  assert.equal(storeConfigured({ KV_REST_API_URL: 'http://fake-kv.example.invalid', KV_REST_API_TOKEN: 't' }), false);
+  assert.equal(storeConfigured({ UPSTASH_REDIS_REST_URL: 'https://x.invalid', KV_REST_API_TOKEN: 't' }), true);
+  assert.equal(storeConfigured({ KV_REST_API_URL: 'https://x.invalid', UPSTASH_REDIS_REST_TOKEN: 't' }), true);
+  const redis = fakeRedis();
+  const store = createStore({ env: kvEnv, fetch: redis.fetchImpl, logger: { log() {} } });
+  assert.equal(store.configured, true);
+  const put = await store.put('requests', { id: 'req-kv', title: 'KV alias' }, []);
+  assert.equal(put.stored, true);
+  assert.ok(redis.calls.every(c => String(c.url).startsWith('https://fake-kv.example.invalid')));
+  const redis2 = fakeRedis();
+  const both = createStore({ env: { UPSTASH_REDIS_REST_URL: 'https://fake-redis.example.invalid',
+    UPSTASH_REDIS_REST_TOKEN: 'test-token', ...kvEnv }, fetch: redis2.fetchImpl, logger: { log() {} } });
+  await both.put('requests', { id: 'req-both', title: 'Both' }, []);
+  assert.ok(redis2.calls.every(c => String(c.url).startsWith('https://fake-redis.example.invalid')));
 });
