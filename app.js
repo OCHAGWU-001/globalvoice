@@ -2,7 +2,7 @@
   const L = window.GlobalVoiceLogic;
   const $ = id => document.getElementById(id);
   const DEMO = !window.Pi;
-  let user = null, currentTask = null, audioBlob = null, audioSeconds = 0;
+  let user = null, accessToken = null, piInitPromise = null, currentTask = null, audioBlob = null, audioSeconds = 0;
 
   const tasks = [
     {id:'gv1',title:'Pidgin market haggling',prompt:'“How much be dis tomato? Abeg reduce am small, I be regular customer.” Talk am like real market.',language:'Nigerian Pidgin',type:'Market & prices',region:'Lagos, Nigeria',pay:0.2,status:'open',demo:true},
@@ -97,6 +97,61 @@
     $('submitSample').disabled = true; render();
   };
 
+  // Pi SDK auth. accessToken/user are memory-only, so a restored or
+  // previously signed-in UI state must re-authenticate before payment.
+  function initPi(){
+    if(!window.Pi) return Promise.resolve(false);
+    if(!piInitPromise){
+      piInitPromise = Promise.resolve(window.Pi.init({version:'2.0', sandbox: L.isSandboxHost(location.hostname, location.search)}))
+        .then(()=>true)
+        .catch(e=>{ console.warn('Pi.init',e); piInitPromise=null; return false; });
+    }
+    return piInitPromise;
+  }
+  async function onIncompletePayment(payment){
+    if(payment?.transaction?.txid){
+      await fetch('/api/payments/complete',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({paymentId:payment.identifier,txid:payment.transaction.txid})}).catch(()=>{});
+    }
+  }
+  async function ensurePiAuth(){
+    if(!window.Pi) return false;
+    if(accessToken && user) return true;
+    if(!await initPi()) return false;
+    try{
+      const auth = await window.Pi.authenticate(['username','payments'], onIncompletePayment);
+      if(!auth?.accessToken) return false;
+      accessToken = auth.accessToken;
+      const r = await fetch('/api/verify',{method:'POST',headers:{Authorization:'Bearer '+accessToken}});
+      const me = r.ok ? await r.json() : null;
+      user = {username: me?.username || auth.user.username, uid: me?.uid || auth.user.uid};
+      $('authBtn').textContent = '👋 @'+user.username;
+      $('profileText').innerHTML = `Signed in as <strong>@${user.username}</strong>. Approved clips, reputation and Pi earnings will appear here.`;
+      $('modeNote').textContent = 'Connected in Pi Browser.';
+      return true;
+    }catch(e){ accessToken=null; user=null; console.warn('Pi authenticate',e); return false; }
+  }
+  function fundDataset(amount, f){
+    return new Promise((resolve,reject)=>{
+      window.Pi.createPayment(
+        {amount, memo:`GlobalVoice dataset: ${f.title}`.slice(0,120), metadata:{kind:'dataset_funding',language:f.language,clips:Number(f.clips)}},
+        { onReadyForServerApproval: async id => {
+            try{
+              const res = await fetch('/api/payments/approve',{method:'POST',headers:{'Content-Type':'application/json',Authorization:'Bearer '+accessToken},body:JSON.stringify({paymentId:id})});
+              if(!res.ok) throw new Error('Server approval failed ('+res.status+')');
+            }catch(err){ reject(err); }
+          },
+          onReadyForServerCompletion: async (id,txid) => {
+            try{
+              const res = await fetch('/api/payments/complete',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({paymentId:id,txid})});
+              if(!res.ok) throw new Error('Server completion failed ('+res.status+')');
+              resolve(true);
+            }catch(err){ reject(err); }
+          },
+          onCancel: () => reject(new Error('Payment cancelled — nothing charged.')),
+          onError: err => reject(err instanceof Error ? err : new Error(String(err))) });
+    });
+  }
+
   // Dataset request + Pi funding (U2A)
   function updateCost(){
     const f = new FormData($('reqForm'));
@@ -111,34 +166,24 @@
     const v = L.validateRequest(f);
     if (!v.ok){ $('reqMsg').textContent = '⚠️ ' + v.errors.join(' '); return; }
     const amount = L.datasetCost(f.clips, f.payPerClip);
-    if (DEMO || !user){
+    if (!window.Pi){
       $('reqMsg').textContent = `✅ DEMO: dataset request validated. In Pi Browser this funds ${amount} Pi via Pi payment; clips then open to verified Pioneers.`;
       return;
     }
+    if (!await ensurePiAuth()){
+      $('reqMsg').textContent = '⚠️ Pi sign-in is required to fund this dataset. Nothing was posted or charged.';
+      return;
+    }
     try{
-      await window.Pi.createPayment(
-        {amount, memo:`GlobalVoice dataset: ${f.title}`.slice(0,120), metadata:{kind:'dataset_funding',language:f.language,clips:Number(f.clips)}},
-        { onReadyForServerApproval: id => fetch('/api/payments/approve',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({paymentId:id})}),
-          onReadyForServerCompletion: (id,txid) => fetch('/api/payments/complete',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({paymentId:id,txid})}),
-          onCancel: () => { $('reqMsg').textContent='Payment cancelled — nothing charged.'; },
-          onError: err => { $('reqMsg').textContent='Payment error: '+err.message; } });
+      await fundDataset(amount, f);
       $('reqMsg').textContent = '✅ Dataset funded with Pi. Voice tasks will open to Pioneers.';
-    }catch(err){ $('reqMsg').textContent = 'Payment error: '+err.message; }
+    }catch(err){ $('reqMsg').textContent = '⚠️ '+(err.message || 'Payment failed — dataset not funded.'); }
   };
 
   if(L.isSandboxHost(location.hostname, location.search)){document.title='[TESTNET] '+document.title;const b=document.createElement('div');b.textContent='🧪 Pi Testnet staging — free test Pi only, no real Pi moves here.';b.style.cssText='background:#7c3aed;color:#fff;text-align:center;padding:8px;font-weight:700';document.body.prepend(b);}
   // Pi auth
   $('authBtn').onclick = async () => {
     if (!window.Pi){ $('modeNote').textContent='Open this app inside Pi Browser to sign in with Pi. Demo mode: no real Pi moves.'; return; }
-    try{
-      window.Pi.init({version:'2.0', sandbox: L.isSandboxHost(location.hostname, location.search)});
-      const auth = await window.Pi.authenticate(['username','payments'], p=>console.log('incomplete payment',p));
-      const r = await fetch('/api/verify',{method:'POST',headers:{Authorization:'Bearer '+auth.accessToken}});
-      const me = await r.json();
-      user = me;
-      $('authBtn').textContent = '👋 @'+(me.username||'Pioneer');
-      $('profileText').innerHTML = `Signed in as <strong>@${me.username||'Pioneer'}</strong>. Approved clips, reputation and Pi earnings will appear here.`;
-      $('modeNote').textContent = 'Connected in Pi Browser.';
-    }catch(e){ $('modeNote').textContent = 'Pi sign-in failed: '+e.message; }
+    if (!await ensurePiAuth()) $('modeNote').textContent = 'Pi sign-in failed. Please try again in Pi Browser.';
   };
 })();
