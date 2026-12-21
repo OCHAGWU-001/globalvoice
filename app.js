@@ -15,6 +15,27 @@
   const saveRefunds = () => localStorage.setItem('gv_refund_requests', JSON.stringify(refundRequests));
   const REFUND_LABELS={requested_pending_operator_payout:'Refund approved — automatic payout pending outgoing wallet. Not sent yet.',refund_sent_automatic:'Refund sent automatically ✓',requested_payment_unverified:'Refund requested — operator must verify the original payment first. Not sent yet.',no_refund_demo:'Demo — no real Pi paid, no refund needed.',no_refund_no_payment:'No Pi payment recorded, no refund needed.'};
 
+// Refund requests must never hang the UI (Isaac, 21 Dec 2026: the
+// "Approving…" button stuck forever). Every refund fetch and the Pi
+// sign-in check before it time out after 20s; on timeout the refund
+// stays pending (never marked sent) and the button is restored so the
+// same idempotent retry can be tapped again safely.
+const REFUND_TIMEOUT_MS=20000;
+async function refundFetch(payload){
+  const ctrl=(typeof AbortController!=='undefined')?new AbortController():null;
+  const timer=ctrl?setTimeout(()=>ctrl.abort(),REFUND_TIMEOUT_MS):null;
+  try{
+    return await fetch('/api/payments/refund-request',{method:'POST',headers:{'Content-Type':'application/json',Authorization:`Bearer ${accessToken}`},body:JSON.stringify(payload),signal:ctrl?ctrl.signal:undefined});
+  } finally { if(timer) clearTimeout(timer); }
+}
+function refundNotice(msg){
+  try{ if(typeof toast==='function') return toast(msg); }catch(e){}
+  const el=document.querySelector('#reqMsg'); if(el) el.textContent=msg;
+}
+async function ensurePiAuthWithTimeout(){
+  return Promise.race([ensurePiAuth(),new Promise((_,rej)=>setTimeout(()=>rej(Object.assign(new Error('Pi sign-in timed out'),{name:'TimeoutError'})),REFUND_TIMEOUT_MS))]);
+}
+
 // Refund approval button: retries the automatic refund payout for a pending
 // refund (same idempotency key server-side, so it can never double-pay).
 document.addEventListener('click',async e=>{
@@ -22,13 +43,22 @@ document.addEventListener('click',async e=>{
   const r=refundRequests.find(x=>x.id===b.dataset.approveRefund); if(!r||!r.paymentId) return;
   b.disabled=true; b.textContent='Approving…';
   try{
-    if(!await ensurePiAuth()){ b.disabled=false; b.textContent='Approve automatic refund'; return; }
-    const res=await fetch('/api/payments/refund-request',{method:'POST',headers:{'Content-Type':'application/json',Authorization:`Bearer ${accessToken}`},body:JSON.stringify({itemId:r.itemId,paymentId:r.paymentId,amount:r.amount})});
+    if(!await ensurePiAuthWithTimeout()){ refundNotice('Pi sign-in is required — refund still pending, not sent yet.'); return; }
+    const res=await refundFetch({itemId:r.itemId,paymentId:r.paymentId,amount:r.amount});
     const data=await res.json().catch(()=>({}));
     if(data.refundStatus) r.status=data.refundStatus;
     if(data.txid) r.txid=data.txid;
     saveRefunds(); renderMyRequests();
-  }catch(err){ b.disabled=false; b.textContent='Approve automatic refund'; }
+    refundNotice(data.refundSent?'Refund sent automatically ✓':(REFUND_LABELS[r.status]||data.note||'Refund still pending — not sent yet. Tap Approve automatic refund to retry safely; it cannot double-pay.'));
+  }catch(err){
+    if(r.status!=='refund_sent_automatic') r.status='requested_pending_operator_payout';
+    saveRefunds();
+    refundNotice(err&&(err.name==='AbortError'||err.name==='TimeoutError')
+      ?'Refund check timed out — still pending, not sent yet. Tap Approve automatic refund to retry safely; it cannot double-pay.'
+      :'Refund check failed — still pending, not sent yet. Tap Approve automatic refund to retry safely; it cannot double-pay.');
+  }finally{
+    if(b.isConnected){ b.disabled=false; b.textContent='Approve automatic refund'; }
+  }
 });
 
   function renderMyRequests(){
@@ -47,13 +77,13 @@ document.addEventListener('click',async e=>{
       if(!confirm(ask)) return;
       let status=refund.status;
       if(refund.refundNeeded && refund.paymentId && inPiBrowser){
-        if(!await ensurePiAuth()){ $('reqMsg').textContent='Pi sign-in is required to request this refund. Request not deleted.'; return; }
+        let refundAuth=false; try{ refundAuth=await ensurePiAuthWithTimeout(); }catch(e){ refundAuth=false; } if(!refundAuth){ $('reqMsg').textContent='Pi sign-in is required to request this refund. Request not deleted.'; return; }
         try{
-          const res=await fetch('/api/payments/refund-request',{method:'POST',headers:{'Content-Type':'application/json',Authorization:'Bearer '+accessToken},body:JSON.stringify({itemId:r.id,paymentId:refund.paymentId,amount:refund.amount})});
+          const res=await refundFetch({itemId:r.id,paymentId:refund.paymentId,amount:refund.amount});
           if(res.ok){ const data=await res.json(); status=data.refundStatus||status; if(data.txid)refund.txid=data.txid; }
           else if([400,401,403].includes(res.status)){ const data=await res.json().catch(()=>({})); $('reqMsg').textContent='Refund request rejected: '+(data.error||res.status)+'. Request not deleted.'; return; }
           else status='requested_payment_unverified';
-        }catch(e){ status='requested_payment_unverified'; }
+        }catch(e){ status='requested_pending_operator_payout'; }
       }
       if(refund.refundNeeded && !refundRequests.some(x=>x.itemId===r.id||(refund.paymentId&&x.paymentId===refund.paymentId))){
         refundRequests.unshift({id:'refund-'+Date.now(),itemId:r.id,title:r.title,amount:refund.amount,paymentId:refund.paymentId,txid:refund.txid,status,createdAt:new Date().toISOString()});
