@@ -10,19 +10,36 @@
   let refundRequests = [];
   try{ refundRequests = JSON.parse(localStorage.getItem('gv_refund_requests')||'[]'); if(!Array.isArray(refundRequests)) refundRequests=[]; }catch(e){ refundRequests=[]; }
   const saveRefunds = () => localStorage.setItem('gv_refund_requests', JSON.stringify(refundRequests));
-  const REFUND_LABELS={requested_pending_operator_payout:'Refund requested — pending operator payout. Not sent yet.',requested_payment_unverified:'Refund requested — operator must verify the original payment first. Not sent yet.',no_refund_demo:'Demo — no real Pi paid, no refund needed.',no_refund_no_payment:'No Pi payment recorded, no refund needed.'};
+  const REFUND_LABELS={requested_pending_operator_payout:'Refund approved — automatic payout pending outgoing wallet. Not sent yet.',refund_sent_automatic:'Refund sent automatically ✓',requested_payment_unverified:'Refund requested — operator must verify the original payment first. Not sent yet.',no_refund_demo:'Demo — no real Pi paid, no refund needed.',no_refund_no_payment:'No Pi payment recorded, no refund needed.'};
+
+// Refund approval button: retries the automatic refund payout for a pending
+// refund (same idempotency key server-side, so it can never double-pay).
+document.addEventListener('click',async e=>{
+  const b=e.target.closest&&e.target.closest('[data-approve-refund]'); if(!b) return;
+  const r=refundRequests.find(x=>x.id===b.dataset.approveRefund); if(!r||!r.paymentId) return;
+  b.disabled=true; b.textContent='Approving…';
+  try{
+    if(!await ensurePiAuth()){ b.disabled=false; b.textContent='Approve automatic refund'; return; }
+    const res=await fetch('/api/payments/refund-request',{method:'POST',headers:{'Content-Type':'application/json',Authorization:`Bearer ${accessToken}`},body:JSON.stringify({itemId:r.itemId,paymentId:r.paymentId,amount:r.amount})});
+    const data=await res.json().catch(()=>({}));
+    if(data.refundStatus) r.status=data.refundStatus;
+    if(data.txid) r.txid=data.txid;
+    saveRefunds(); renderMyRequests();
+  }catch(err){ b.disabled=false; b.textContent='Approve automatic refund'; }
+});
+
   function renderMyRequests(){
     let box=$('myRequests');
     if(!box){ box=document.createElement('div'); box.id='myRequests'; $('reqForm').after(box); }
     const mine=myRequests.filter(r=>L.canDeleteLocalRequest(r,user?.username));
-    const refundsHtml=refundRequests.length ? '<h3>My refund requests</h3>' + refundRequests.map(r=>`<p class="muted">“${esc(r.title)}” · ${r.amount} Pi · ${esc(REFUND_LABELS[r.status]||r.status)}</p>`).join('') : '';
+    const refundsHtml=refundRequests.length ? '<h3>My refund requests</h3>' + refundRequests.map(r=>`<p class="muted">“${esc(r.title)}” · ${r.amount} Pi · ${esc(REFUND_LABELS[r.status]||r.status)}${r.status==='requested_pending_operator_payout'&&r.paymentId?` <button class="btn small" data-approve-refund="${esc(r.id)}">Approve automatic refund</button>`:''}</p>`).join('') : '';
     box.innerHTML = (mine.length ? '<h3>My local dataset requests</h3>' + mine.map(r=>`<article class="card"><h3>${esc(r.title)}</h3><p class="muted">${esc(r.language)} · ${esc(r.type)} · ${Number(r.clips)||0} clips · ${esc(r.status||'saved')}</p><button class="btn small ghost" data-delete-request="${esc(r.id)}">Delete local request</button></article>`).join('') : '') + refundsHtml;
     box.querySelectorAll('[data-delete-request]').forEach(b=>b.onclick=async ()=>{
       const r=myRequests.find(x=>x.id===b.dataset.deleteRequest);
       const refund=L.refundOnDelete(r,user?.username);
       if(!refund.eligible) return;
       const ask=refund.refundNeeded
-        ? `Delete “${r.title}” and request a refund of ${refund.amount} Pi? The refund is NOT instant and NOT automatic: it is paid back separately by the operator from the app outgoing wallet after checking your original payment. Pi network fees already paid cannot be returned.`
+        ? `Delete “${r.title}” and request a refund of ${refund.amount} Pi? The refund is approved and sent automatically from the app outgoing wallet after checking your original payment; if that wallet is not ready yet, it stays pending and the Approve automatic refund button retries it. Pi network fees already paid cannot be returned.`
         : `Delete “${r.title}” from this device? ${refund.label}`;
       if(!confirm(ask)) return;
       let status=refund.status;
@@ -30,7 +47,7 @@
         if(!await ensurePiAuth()){ $('reqMsg').textContent='Pi sign-in is required to request this refund. Request not deleted.'; return; }
         try{
           const res=await fetch('/api/payments/refund-request',{method:'POST',headers:{'Content-Type':'application/json',Authorization:'Bearer '+accessToken},body:JSON.stringify({itemId:r.id,paymentId:refund.paymentId,amount:refund.amount})});
-          if(res.ok){ const data=await res.json(); status=data.refundStatus||status; }
+          if(res.ok){ const data=await res.json(); status=data.refundStatus||status; if(data.txid)refund.txid=data.txid; }
           else if([400,401,403].includes(res.status)){ const data=await res.json().catch(()=>({})); $('reqMsg').textContent='Refund request rejected: '+(data.error||res.status)+'. Request not deleted.'; return; }
           else status='requested_payment_unverified';
         }catch(e){ status='requested_payment_unverified'; }
