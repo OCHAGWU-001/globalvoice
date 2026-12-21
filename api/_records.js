@@ -21,6 +21,17 @@
 const L = require('../logic');
 const { storeFromDeps } = require('./_store');
 const queue = require('./_queue');
+const { createLimiter, guard, safeError } = require('./_guard');
+
+// Traffic shape (shared free Upstash command budget): the public board
+// is 2 Redis commands uncached and 0 for unauthenticated repeats
+// inside the cache window; contributions/refunds lists are a handful
+// of commands via listMany, never one GET per record or per request.
+// Rate limits are per-instance in-memory (zero Redis commands) and
+// generous for shared mobile-NAT IPs; writes also limit per uid.
+const BOARD_LIMIT = 50;
+const BOARD_CACHE_MS = 30000;
+const CONTRIBUTIONS_TOTAL_CAP = 200;
 
 const REQUESTS = 'requests';
 const CONTRIBUTIONS = 'contributions';
@@ -36,7 +47,8 @@ function cleanId(v) {
   return /^[A-Za-z0-9:_-]{3,96}$/.test(s) ? s : null;
 }
 function tokenOf(req) {
-  return String((req.headers && req.headers.authorization) || '').replace(/^Bearer\s+/i, '').trim();
+  const token = String((req.headers && req.headers.authorization) || '').replace(/^Bearer\s+/i, '').trim();
+  return token.length <= 4096 ? token : '';
 }
 async function requireMe(req, pi) {
   const token = tokenOf(req);
@@ -58,7 +70,8 @@ function depsOf(depsOverride) {
   };
 }
 function fail(res, json, e) {
-  return json(res, (e && e.status) || 500, { error: (e && e.message) || 'Server error' });
+  const safe = safeError(e);
+  return json(res, safe.status, { error: safe.error, code: safe.code });
 }
 
 // ---- public views (uids stripped, always) ----
@@ -127,22 +140,36 @@ async function verifyFundingPayment(pi, me, requestId, paymentId, expectedAmount
 
 // ---- dataset requests: GET (public board + mine) / POST (auth) ----
 function makeDatasetRequestsHandler(depsOverride) {
+  const getLimiter = createLimiter({ limit: 180, windowMs: 60000 });
+  const postIpLimiter = createLimiter({ limit: 60, windowMs: 60000 });
+  const postUidLimiter = createLimiter({ limit: 60, windowMs: 3600000 });
+  let boardCache = null; // unauthenticated board only, per instance
   return async (req, res) => {
     const d = depsOf(depsOverride);
     const { pi, json } = d.piJson;
     try {
       if (req.method === 'GET') {
+        if (!guard(req, res, json, { limiter: getLimiter, maxBody: false, now: d.now() })) return;
         let me = null;
         if (tokenOf(req)) me = await requireMe(req, pi);
-        const listed = await d.store.list(REQUESTS, { limit: 100 });
+        if (!me && boardCache && d.now() - boardCache.at < BOARD_CACHE_MS) {
+          return json(res, 200, boardCache.payload);
+        }
+        const listed = await d.store.list(REQUESTS, { limit: BOARD_LIMIT });
         const requests = listed.records
           .filter(r => r.status !== 'deleted' || (me && String(r.ownerUid) === String(me.uid)))
           .map(r => publicRequest(r, me && me.uid));
-        return json(res, 200, { ok: true, configured: listed.configured,
-          code: listed.code || null, requests });
+        const payload = { ok: true, configured: listed.configured,
+          code: listed.code || null, requests };
+        if (!me && listed.configured && !listed.code) {
+          boardCache = { at: d.now(), payload };
+        }
+        return json(res, 200, payload);
       }
       if (req.method !== 'POST') return json(res, 405, { error: 'GET or POST only' });
+      if (!guard(req, res, json, { limiter: postIpLimiter, now: d.now() })) return;
       const me = await requireMe(req, pi);
+      if (!guard(req, res, json, { limiter: postUidLimiter, key: 'uid:' + me.uid, maxBody: false, now: d.now() })) return;
       const body = req.body || {};
       const id = cleanId(body.id || body.requestId);
       if (!id) return json(res, 400, { error: 'valid request id required' });
@@ -158,10 +185,13 @@ function makeDatasetRequestsHandler(depsOverride) {
             code: d.store.configured ? 'request_not_on_server' : 'store_not_configured',
             note: 'No server record to delete; local delete only.' });
         }
+        const previousStatus = existing.status;
         existing.status = 'deleted';
         existing.updatedAt = new Date(d.now()).toISOString();
         const put = await d.store.put(REQUESTS, existing,
-          [{ name: 'owner', value: existing.ownerUid }, { name: 'status', value: 'deleted' }]);
+          [{ name: 'owner', value: existing.ownerUid }, { name: 'status', value: 'deleted' }],
+          { previousIndexes: [{ name: 'status', value: previousStatus }] });
+        if (put.stored) boardCache = null;
         return json(res, put.stored ? 200 : 202, { ok: true, configured: put.configured,
           stored: put.stored, code: put.code || null, request: publicRequest(existing, me.uid) });
       }
@@ -172,6 +202,13 @@ function makeDatasetRequestsHandler(depsOverride) {
         payPerClip: Number(body.payPerClip),
         noIdentify: Boolean(body.noIdentify), noCloning: Boolean(body.noCloning),
       };
+      // Funded economics are frozen: after funding, clips/payPerClip
+      // (and therefore clip payouts) cannot be inflated by re-POSTing
+      // the request; the verified payment fixed them.
+      if (existing && existing.status === 'funded') {
+        fields.clips = Number(existing.clips);
+        fields.payPerClip = Number(existing.payPerClip);
+      }
       const v = L.validateRequest(fields);
       if (!v.ok) return json(res, 400, { error: v.errors.join(' ') });
       const amount = L.datasetCost(fields.clips, fields.payPerClip);
@@ -195,8 +232,27 @@ function makeDatasetRequestsHandler(depsOverride) {
         createdAt: (existing && existing.createdAt) || ts,
         updatedAt: ts,
       };
-      const put = await d.store.put(REQUESTS, record,
-        [{ name: 'owner', value: record.ownerUid }, { name: 'status', value: record.status }]);
+      const indexes = [{ name: 'owner', value: record.ownerUid },
+        { name: 'status', value: record.status }];
+      let put;
+      if (!existing && d.store.create) {
+        // Insert-if-absent: a concurrent create of the same id by
+        // someone else must not be overwritten (ownership race).
+        put = await d.store.create(REQUESTS, record, indexes);
+        if (put.exists) {
+          const winner = (await d.store.get(REQUESTS, id)).record;
+          if (winner && String(winner.ownerUid) !== String(me.uid)) {
+            return json(res, 403, { error: 'Dataset request belongs to a different user' });
+          }
+          put = await d.store.put(REQUESTS, record, indexes,
+            { previousIndexes: [{ name: 'status', value: winner && winner.status }] });
+        }
+      } else {
+        put = await d.store.put(REQUESTS, record, indexes,
+          { previousIndexes: [{ name: 'status', value: existing && existing.status },
+            { name: 'owner', value: existing && existing.ownerUid }] });
+      }
+      if (put.stored) boardCache = null;
       return json(res, put.stored ? 200 : 202, {
         ok: true, configured: put.configured, stored: put.stored, code: put.code || null,
         request: publicRequest(record, me.uid),
@@ -218,36 +274,54 @@ function sanitizeProof(body, seconds) {
     mimeType: mimeType && /^[a-z0-9.+-]+\/[a-z0-9.+-]+$/i.test(mimeType) ? mimeType : null,
     sizeBytes: Number.isFinite(sizeBytes) && sizeBytes >= 0 && sizeBytes <= 100 * 1024 * 1024
       ? Math.round(sizeBytes) : null,
-    fileName: cleanStr(p.fileName || body.fileName, 120),
+    // fileName intentionally not stored (data minimisation).
     recordedAt: cleanStr(p.recordedAt || body.recordedAt, 40),
     audioStored: false, // metadata only, by design
   };
 }
 function makeContributionsHandler(depsOverride) {
+  const getUidLimiter = createLimiter({ limit: 60, windowMs: 60000 });
+  const getIpLimiter = createLimiter({ limit: 180, windowMs: 60000 });
+  const postIpLimiter = createLimiter({ limit: 60, windowMs: 60000 });
+  const postUidLimiter = createLimiter({ limit: 120, windowMs: 3600000 });
   return async (req, res) => {
     const d = depsOf(depsOverride);
     const { pi, json } = d.piJson;
     try {
+      if (req.method === 'GET' &&
+          !guard(req, res, json, { limiter: getIpLimiter, maxBody: false, now: d.now() })) return;
+      if (req.method === 'POST' &&
+          !guard(req, res, json, { limiter: postIpLimiter, now: d.now() })) return;
       const me = await requireMe(req, pi);
       if (req.method === 'GET') {
+        if (!guard(req, res, json, { limiter: getUidLimiter, key: 'uid:' + me.uid, maxBody: false, now: d.now() })) return;
+        // Bounded fan-out: mine + my requests in 2 lists, then ONE
+        // listMany for contributions to my requests (<=20 ZREVRANGE +
+        // 1 MGET) instead of a full list call per request.
         const mine = await d.store.list(CONTRIBUTIONS,
-          { indexName: 'contributor', indexValue: String(me.uid), limit: 100 });
+          { indexName: 'contributor', indexValue: String(me.uid), limit: 50 });
         const myRequests = await d.store.list(REQUESTS,
-          { indexName: 'owner', indexValue: String(me.uid), limit: 100 });
+          { indexName: 'owner', indexValue: String(me.uid), limit: 20 });
         const byId = new Map();
         for (const c of mine.records) byId.set(c.id, c);
-        for (const r of myRequests.records.slice(0, 20)) {
-          const forRequest = await d.store.list(CONTRIBUTIONS,
-            { indexName: 'request', indexValue: r.id, limit: 100 });
-          for (const c of forRequest.records) byId.set(c.id, c);
+        let truncated = Boolean(mine.truncated || myRequests.truncated);
+        const requestIds = myRequests.records.map(r => r.id).filter(Boolean);
+        if (requestIds.length && d.store.listMany) {
+          const forRequests = await d.store.listMany(CONTRIBUTIONS,
+            requestIds.map(id => ({ indexName: 'request', indexValue: id, limit: 50 })));
+          truncated = truncated || Boolean(forRequests.truncated);
+          for (const c of forRequests.records) byId.set(c.id, c);
         }
-        const contributions = [...byId.values()]
-          .sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)))
+        const sorted = [...byId.values()]
+          .sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
+        if (sorted.length > CONTRIBUTIONS_TOTAL_CAP) truncated = true;
+        const contributions = sorted.slice(0, CONTRIBUTIONS_TOTAL_CAP)
           .map(c => publicContribution(c, me.uid));
         return json(res, 200, { ok: true, configured: mine.configured,
-          code: mine.code || null, contributions });
+          code: mine.code || null, truncated, contributions });
       }
       if (req.method !== 'POST') return json(res, 405, { error: 'GET or POST only' });
+      if (!guard(req, res, json, { limiter: postUidLimiter, key: 'uid:' + me.uid, maxBody: false, now: d.now() })) return;
       const body = req.body || {};
       if (body.audio || body.audioBase64 || body.dataUrl ||
           (body.proof && (body.proof.audio || body.proof.dataUrl || body.proof.base64))) {
@@ -276,6 +350,14 @@ function makeContributionsHandler(depsOverride) {
         if (String(existing.contributorUid) !== String(me.uid)) {
           return json(res, 403, { error: 'Contribution belongs to a different contributor' });
         }
+        // Self-heal indexes if the original create was interrupted.
+        if (d.store.indexRecord) {
+          await d.store.indexRecord(CONTRIBUTIONS, existing, [
+            { name: 'contributor', value: existing.contributorUid },
+            { name: 'request', value: existing.requestId },
+            { name: 'status', value: existing.status },
+          ]).catch(() => {});
+        }
         return json(res, 200, { ok: true, configured: true, stored: true, alreadyRecorded: true,
           contribution: publicContribution(existing, me.uid) });
       }
@@ -293,18 +375,31 @@ function makeContributionsHandler(depsOverride) {
         proof: sanitizeProof(body, seconds),
         status: 'in_review',
         demo,
-        amount: Number.isFinite(pay) && pay > 0 ? L.contributorPayout(pay) : null,
+        amount: Number.isFinite(pay) && pay > 0 && pay <= 100 ? L.contributorPayout(pay) : null,
         contributorUid: String(me.uid), // server-only: the payout target
         contributorUsername: cleanStr(me.username, 64),
         requesterUid: request ? String(request.ownerUid) : null, // server-only
         payoutStatus: null, payoutCode: null, payoutPaymentId: null, txid: null,
         createdAt: ts, updatedAt: ts, approvedAt: null,
       };
-      const put = await d.store.put(CONTRIBUTIONS, record, [
+      const contributionIndexes = [
         { name: 'contributor', value: record.contributorUid },
         { name: 'request', value: record.requestId },
         { name: 'status', value: record.status },
-      ]);
+      ];
+      const put = d.store.create
+        ? await d.store.create(CONTRIBUTIONS, record, contributionIndexes)
+        : await d.store.put(CONTRIBUTIONS, record, contributionIndexes);
+      if (put.exists) { // concurrent submit of the same id won
+        const winner = (await d.store.get(CONTRIBUTIONS, id)).record;
+        if (winner && String(winner.contributorUid) !== String(me.uid)) {
+          return json(res, 403, { error: 'Contribution belongs to a different contributor' });
+        }
+        if (winner) {
+          return json(res, 200, { ok: true, configured: true, stored: true,
+            alreadyRecorded: true, contribution: publicContribution(winner, me.uid) });
+        }
+      }
       return json(res, put.stored ? 200 : 202, {
         ok: true, configured: put.configured, stored: put.stored, code: put.code || null,
         contribution: publicContribution(record, me.uid),
@@ -319,12 +414,16 @@ function makeContributionsHandler(depsOverride) {
 // ---- requester approve: verified owner -> payout captured uid ----
 function makeContributionApproveHandler(config, depsOverride) {
   const cfg = config || {};
+  const postIpLimiter = createLimiter({ limit: 60, windowMs: 60000 });
+  const postUidLimiter = createLimiter({ limit: 120, windowMs: 3600000 });
   return async (req, res) => {
     const d = depsOf(depsOverride);
     const { pi, json } = d.piJson;
     if (req.method !== 'POST') return json(res, 405, { error: 'POST only' });
+    if (!guard(req, res, json, { limiter: postIpLimiter, now: d.now() })) return;
     try {
       const me = await requireMe(req, pi);
+      if (!guard(req, res, json, { limiter: postUidLimiter, key: 'uid:' + me.uid, maxBody: false, now: d.now() })) return;
       const contributionId = cleanId((req.body || {}).contributionId || (req.body || {}).id);
       if (!contributionId) return json(res, 400, { error: 'contributionId required' });
       if (!d.store.configured) {
@@ -356,6 +455,23 @@ function makeContributionApproveHandler(config, depsOverride) {
         return json(res, 200, { ok: true, alreadyPaid: true, payoutSent: true,
           status: 'paid', contribution: publicContribution(contribution, me.uid) });
       }
+      // Funded-clips cap: approvals (paid + approved-blocked, excluding
+      // this one) may not exceed the funded clip count, so clip
+      // payouts cannot outrun the funding. Exact for clips <= 100
+      // (list cap); larger requests are counted up to the cap.
+      if (contribution.status !== 'approved_payout_blocked' &&
+          Number(request.clips) > 0) {
+        const siblings = await d.store.list(CONTRIBUTIONS,
+          { indexName: 'request', indexValue: request.id, limit: 100 });
+        const committed = siblings.records.filter(c =>
+          c.id !== contribution.id &&
+          (c.status === 'paid' || c.status === 'approved_payout_blocked')).length;
+        if (committed >= Number(request.clips)) {
+          return json(res, 409, { ok: false, payoutSent: false,
+            status: 'payout_blocked', code: 'funded_clips_exhausted',
+            error: 'All funded clips for this dataset request are already approved/paid, so no further clip payout can be sent.' });
+        }
+      }
       const amount = L.contributorPayout(request.payPerClip);
       const idempotencyKey = ('clip-pay-' + contributionId)
         .replace(/[^A-Za-z0-9:_-]/g, '-').slice(0, 64);
@@ -376,6 +492,7 @@ function makeContributionApproveHandler(config, depsOverride) {
           uid: String(contribution.contributorUid), idempotencyKey, kind: 'voice_clip_pay' },
       }), d.now);
       const { emitAdminAlert } = require('./_admin');
+      const previousContributionStatus = contribution.status;
       contribution.approvedAt = contribution.approvedAt || new Date(d.now()).toISOString();
       contribution.updatedAt = new Date(d.now()).toISOString();
       contribution.amount = amount;
@@ -402,7 +519,7 @@ function makeContributionApproveHandler(config, depsOverride) {
         { name: 'contributor', value: contribution.contributorUid },
         { name: 'request', value: contribution.requestId },
         { name: 'status', value: contribution.status },
-      ]);
+      ], { previousIndexes: [{ name: 'status', value: previousContributionStatus }] });
       if (outcome.ok) {
         return json(res, 200, { ok: true, payoutSent: true, alreadySent: outcome.alreadySent,
           status: 'paid', stored: put.stored, queue: queue.publicQueueRecord(outcome.record),
@@ -420,14 +537,18 @@ function makeContributionApproveHandler(config, depsOverride) {
 
 // ---- own refunds: GET merge source for the client ----
 function makeOwnRefundsHandler(depsOverride) {
+  const getUidLimiter = createLimiter({ limit: 60, windowMs: 60000 });
+  const getIpLimiter = createLimiter({ limit: 180, windowMs: 60000 });
   return async (req, res) => {
     const d = depsOf(depsOverride);
     const { pi, json } = d.piJson;
     if (req.method !== 'GET') return json(res, 405, { error: 'GET only' });
+    if (!guard(req, res, json, { limiter: getIpLimiter, maxBody: false, now: d.now() })) return;
     try {
       const me = await requireMe(req, pi);
+      if (!guard(req, res, json, { limiter: getUidLimiter, key: 'uid:' + me.uid, maxBody: false, now: d.now() })) return;
       const listed = await d.store.list(queue.COLLECTION,
-        { indexName: 'uid', indexValue: String(me.uid), limit: 100 });
+        { indexName: 'uid', indexValue: String(me.uid), limit: 50 });
       const refunds = listed.records
         .filter(r => r.type === 'refund')
         .map(r => ({

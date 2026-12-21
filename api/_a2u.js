@@ -116,7 +116,10 @@ async function executePayout({ config, input, deps }) {
   const balance = native ? Number(native.balance) : 0;
   if (!(balance >= amount + feeStroops / 1e7)) {
     throw fail(503, 'outgoing_wallet_insufficient_balance',
-      `Outgoing app wallet balance (${balance} Pi) does not cover payout ${amount} Pi + network fee. Top up the outgoing float from the receiving wallet. Payout not created.`,
+      // Balance figure stays in `extra` (admin-only response); the
+      // message reaches requesters/contributors via refund/approve
+      // notes and must not disclose the outgoing wallet balance.
+      'Outgoing app wallet balance does not cover this payout + network fee. Top up the outgoing float from the receiving wallet. Payout not created.',
       { balance, network });
   }
 
@@ -150,7 +153,7 @@ async function executePayout({ config, input, deps }) {
   if (payment.from_address && payment.from_address !== fromAddress) {
     // Pi would pay from a different wallet than the seed we hold: the
     // outgoing wallet is not the connected/approved one. Never sign.
-    try { await pi(`/payments/${paymentId}/cancel`, {}); } catch (e) { /* best effort */ }
+    try { await pi(`/payments/${encodeURIComponent(paymentId)}/cancel`, {}); } catch (e) { /* best effort */ }
     throw fail(409, 'outgoing_wallet_mismatch',
       'Pi payment sender does not match the configured outgoing app wallet (outgoing wallet likely not approved/connected yet). No transaction signed.',
       { paymentId, network });
@@ -186,7 +189,7 @@ async function executePayout({ config, input, deps }) {
     } catch (e) {
       // Ambiguous submit: check whether Pi already recorded a transaction.
       try {
-        const check = await pi(`/payments/${paymentId}`, { method: 'GET' });
+        const check = await pi(`/payments/${encodeURIComponent(paymentId)}`, { method: 'GET' });
         txid = check && check.transaction && check.transaction.txid;
       } catch (e2) { /* fall through */ }
       if (!txid) {
@@ -207,7 +210,7 @@ async function executePayout({ config, input, deps }) {
 
   let completed;
   try {
-    completed = await pi(`/payments/${paymentId}/complete`, { body: { txid } });
+    completed = await pi(`/payments/${encodeURIComponent(paymentId)}/complete`, { body: { txid } });
   } catch (e) {
     throw fail(502, 'payout_submitted_completion_pending',
       'Payout transaction submitted but Pi completion not confirmed. Retry with the SAME idempotencyKey; it will only complete, not pay again.',
@@ -221,9 +224,12 @@ async function executePayout({ config, input, deps }) {
 }
 
 function makePayoutHandler(config, depsOverride) {
+  const { createLimiter, guard } = require('./_guard');
+  const postIpLimiter = createLimiter({ limit: 60, windowMs: 60000 });
   return async (req, res) => {
     const { json } = require('./_pi');
     if (req.method !== 'POST') return json(res, 405, { error: 'POST only' });
+    if (!guard(req, res, json, { limiter: postIpLimiter })) return;
     const env = (depsOverride && depsOverride.env) || process.env;
     if (!adminOk(req, env)) {
       return json(res, 403, { error: 'Payout requires operator approval (admin secret).' });
@@ -231,6 +237,11 @@ function makePayoutHandler(config, depsOverride) {
     const body = req.body || {};
     const itemId = body.itemId || body[config.itemField];
     const uid = body.uid;
+    if (!/^[A-Za-z0-9:_-]{1,128}$/.test(String(itemId || '')) ||
+        !/^[A-Za-z0-9_-]{1,64}$/.test(String(uid || '')) ||
+        (body.paymentId && !/^[A-Za-z0-9_-]{1,128}$/.test(String(body.paymentId)))) {
+      return json(res, 400, { error: 'valid itemId, uid and paymentId required' });
+    }
     const idempotencyKey = String(body.idempotencyKey || '');
     const amount = validAmount(body.amount, env);
     if (!itemId || !uid || amount === null) {

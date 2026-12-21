@@ -1,8 +1,11 @@
 const {pi,json}=require('../_pi');
+const {createLimiter,guard,safeError}=require('../_guard');
+const ipLimiter=createLimiter({limit:300,windowMs:60000});
 // Server-side completion (Phase III). Idempotent for SDK retries; the txid
 // must match the payment's own blockchain transaction when Pi has one.
 module.exports=async(req,res)=>{
   if(req.method!=='POST')return json(res,405,{error:'POST only'});
+  if(!guard(req,res,json,{limiter:ipLimiter}))return;
   const paymentId=String((req.body||{}).paymentId||'').trim();
   const txid=String((req.body||{}).txid||'').trim();
   if(!/^[A-Za-z0-9_-]{1,128}$/.test(paymentId)||!/^[A-Za-z0-9_-]{1,128}$/.test(txid))
@@ -18,5 +21,5 @@ module.exports=async(req,res)=>{
       return json(res,400,{error:'txid does not match this payment'});
     await pi(`/payments/${encodeURIComponent(paymentId)}/complete`,{body:{txid}});
     return json(res,200,{ok:true,paymentId,txid});
-  }catch(e){return json(res,e.status||500,{error:e.message});}
+  }catch(e){const safe=safeError(e);return json(res,safe.status,{error:safe.error,code:safe.code});}
 };

@@ -22,7 +22,7 @@ Optional push alerts: set env `ADMIN_ALERT_WEBHOOK_URL` (Production and Preview 
 
 Live status snapshot: `GET https://globalvoice-ten.vercel.app/api/admin/status` (Mainnet) or `GET https://globalvoice-sandbox.vercel.app/api/admin/status` (Testnet), header `x-admin-secret: <ADMIN_SECRET value>` (value stays in Vercel env / Isaac's hands, never in chat or repo). Returns network, outgoing wallet configured/seed-valid/masked address/balance when Horizon answers, incomplete App-to-User payments count/total/ids/amounts/status, and whether the alert webhook is configured. No secrets, uids or full addresses are returned; without the secret it returns 403.
 
-## Cross-device records + refund/payout queue (optional Upstash store)
+## Cross-device records + refund/payout queue (Upstash store (configured, shared free DB))
 
 Server records are implemented in `api/_store.js` (Upstash Redis REST, JSON records + time/owner/contributor/request/status indexes, 3s timeout), `api/_queue.js` (idempotent refund/payout queue: status, attempts, amount, item, payment, network, blocker code, timestamps) and `api/_records.js`:
 
@@ -33,12 +33,9 @@ Server records are implemented in `api/_store.js` (Upstash Redis REST, JSON reco
 - `GET /api/refunds` — your own refund queue records, merged into the client refund list.
 - Refund and direct payout attempts also write queue records; a queue record already sent is never executed again. Uids live only inside stored server records — never in logs, admin alerts, client responses or admin status (counts only).
 
-**Graceful fallback:** until the env vars below are set, the store is logs-only (`PI_STORE_FALLBACK` in Vercel Logs): reads return `configured:false`, writes return `stored:false`, and the client merges server data over local/DEMO records without dropping anything local. Nothing is claimed cross-device or stored unless Redis confirmed the write.
+**Graceful fallback:** if the store is unreachable, it is logs-only (`PI_STORE_FALLBACK` in Vercel Logs): reads return `configured:false`, writes return `stored:false`, and the client merges server data over local/DEMO records without dropping anything local. Nothing is claimed cross-device or stored unless Redis confirmed the write.
 
-### Exact Upstash setup (Isaac, later — no values in chat/repo)
+### Upstash status
 
-1. In Upstash, create **two separate Redis databases**: e.g. `globalvoice-mainnet` and `globalvoice-testnet`. Never share one database between networks.
-2. For each database, open its **REST API** section and copy its REST URL and REST token.
-3. In Vercel project `globalvoice` → Settings → Environment Variables, add for **Production** only: `UPSTASH_REDIS_REST_URL` + `UPSTASH_REDIS_REST_TOKEN` (the Vercel Marketplace aliases `KV_REST_API_URL` + `KV_REST_API_TOKEN` are also accepted) from `globalvoice-mainnet`; add for **Preview** only: the same two names from `globalvoice-testnet`. (The sandbox/Testnet deployment is a Preview deployment.)
-4. Redeploy Production (main branch) and Preview (staging branch) so both pick up the new env.
-5. Verify: `GET /api/admin/status` with the `x-admin-secret` header shows `store.configured:true`, `config.upstashStoreConfigured:true` and `queue.counts` on each deployment (Mainnet vs Testnet counts are independent); without the secret it still returns 403. Then fund a request on one device and confirm it appears on another.
+**Upstash (configured 21 Dec 2026):** one shared Free Upstash Redis database (`pi-apps-shared`, $0, no card) is connected via Vercel Marketplace to all three Pi app projects, Production + Preview; app+network-namespaced keys separate HumanMissions/GlobalVoice/FoundIt and Mainnet/Testnet. Env names are `KV_REST_API_URL` + `KV_REST_API_TOKEN` (aliases `UPSTASH_REDIS_REST_URL` + `UPSTASH_REDIS_REST_TOKEN` also accepted). Free limits shared across all apps/environments: 500K commands/month, 250 MB, 10 GB bandwidth/month — rate limits, bounded listings and caching keep usage inside that; if the store is unreachable the app falls back gracefully and never claims records were stored.
+Verify: `GET /api/admin/status` with `x-admin-secret` shows store configured + queue counts; without secret 403.

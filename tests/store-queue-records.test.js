@@ -21,21 +21,53 @@ function mockRes() {
 }
 const json = (res, c, b) => { res.statusCode = c; res.body = b; };
 
-// Minimal fake Upstash Redis REST: pipeline endpoint, SET/GET/ZADD/ZREVRANGE.
+// Minimal fake Upstash Redis REST: pipeline endpoint with SET (incl.
+// NX/PX), GET/MGET, DEL, ZADD/ZREM/ZREVRANGE and the lock-release EVAL.
+// `commandCount` counts individual Redis commands (the Upstash budget
+// unit), not HTTP pipeline calls.
 function fakeRedis() {
   const strings = new Map(); const zsets = new Map(); const calls = [];
+  const expiries = new Map();
+  let commandCount = 0;
+  const alive = key => {
+    if (expiries.has(key) && Date.now() >= expiries.get(key)) {
+      strings.delete(key); expiries.delete(key);
+    }
+    return strings.has(key);
+  };
   const fetchImpl = async (url, opts) => {
     calls.push({ url, opts });
     assert.match(url, /\/pipeline$/);
     assert.equal(opts.headers.Authorization, ['Bearer', 'test' + '-token'].join(' '));
     const cmds = JSON.parse(opts.body);
+    commandCount += cmds.length;
     const out = cmds.map(cmd => {
       const [op, key, a, b] = cmd;
-      if (op === 'SET') { strings.set(key, a); return { result: 'OK' }; }
-      if (op === 'GET') return { result: strings.has(key) ? strings.get(key) : null };
+      if (op === 'SET') {
+        const nx = cmd.includes('NX');
+        if (nx && alive(key)) return { result: null };
+        strings.set(key, a);
+        const px = cmd.indexOf('PX');
+        if (px >= 0) expiries.set(key, Date.now() + Number(cmd[px + 1]));
+        else expiries.delete(key);
+        return { result: 'OK' };
+      }
+      if (op === 'GET') return { result: alive(key) ? strings.get(key) : null };
+      if (op === 'MGET') return { result: cmd.slice(1).map(k => alive(k) ? strings.get(k) : null) };
+      if (op === 'DEL') { const had = alive(key); strings.delete(key); expiries.delete(key); return { result: had ? 1 : 0 }; }
+      if (op === 'EVAL') { // lock compare-and-delete: KEYS[1]=cmd[3], ARGV[1]=cmd[4]
+        if (alive(cmd[3]) && strings.get(cmd[3]) === cmd[4]) {
+          strings.delete(cmd[3]); expiries.delete(cmd[3]); return { result: 1 };
+        }
+        return { result: 0 };
+      }
       if (op === 'ZADD') {
         if (!zsets.has(key)) zsets.set(key, new Map());
         zsets.get(key).set(b, Number(a)); return { result: 1 };
+      }
+      if (op === 'ZREM') {
+        const z = zsets.get(key); const had = z && z.delete(a);
+        return { result: had ? 1 : 0 };
       }
       if (op === 'ZREVRANGE') {
         const members = [...(zsets.get(key) || new Map()).entries()]
@@ -46,7 +78,9 @@ function fakeRedis() {
     });
     return { ok: true, status: 200, json: async () => out };
   };
-  return { strings, zsets, calls, fetchImpl };
+  return { strings, zsets, calls, fetchImpl,
+    get commandCount() { return commandCount; },
+    resetCommandCount() { commandCount = 0; } };
 }
 function configuredStore(redis, extra) {
   return createStore(Object.assign({
@@ -495,9 +529,9 @@ test('client + docs + env: endpoints wired, metadata-only, exact Upstash setup',
     assert.match(s, /UPSTASH_REDIS_REST_URL/);
     assert.match(s, /KV_REST_API_URL/);
     assert.match(s, /KV_REST_API_TOKEN/);
-    assert.match(s, /globalvoice-mainnet/);
-    assert.match(s, /globalvoice-testnet/);
-    assert.match(s, /Production.*Mainnet|separate.*databases/i);
+    assert.match(s, /pi-apps-shared/);
+    assert.match(s, /shared Free/i);
+    assert.match(s, /Production \+ Preview|Production.*Preview/i);
     assert.match(s, /contributorUid/);
     assert.match(s, /logs-only/);
   }
