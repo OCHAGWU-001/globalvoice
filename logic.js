@@ -78,7 +78,7 @@
   const TRANSITIONS = {open:['recorded','cancelled'], recorded:['in_review','open'], in_review:['approved','rejected'], approved:['paid'], paid:[], rejected:['open'], cancelled:[]};
   function canTransition(from,to){ return (TRANSITIONS[from]||[]).includes(to); }
   function canDeleteLocalRequest(r, username){
-    if(!r || !/^req-/.test(String(r.id||''))) return false;
+    if(!r || !(/^req-/.test(String(r.id||'')) || r.mine)) return false;
     if(r.owner && username && r.owner!==username) return false;
     return true;
   }
@@ -140,5 +140,49 @@
     if(opts.inPiBrowser) return {authLabel,showWebSignIn:false,banner:'Inside Pi Browser ('+network+') — tap Sign in with Pi to verify your account.'+(opts.savedUsername?' Saved username is not signed in yet.':'')};
     return {authLabel,showWebSignIn:true,banner:'Regular browser ('+network+') — demo flow here; use Sign in with Pi ('+network+' web), or open the app in Pi Browser for payments.'};
   }
-  return {networkSwitcher,isSandboxHost,isPiNetHost,detectPiBrowserContext,authUiState,MAINNET_PINET_HOST,TESTNET_PINET_HOST,LANGUAGES,TASK_TYPES,CONSENT_TIERS,BANNED,FEE_RATE,filterTasks,safetyCheck,validateConsent,validateSample,validateRequest,datasetCost,contributorPayout,reputation,canTransition,canDeleteLocalRequest,refundOnDelete};
+
+  // Cross-device merge: server records win on id, local/demo records the
+  // server does not know yet are kept (logs-only fallback, offline, or
+  // not yet synced). Never drops a local record just because the server
+  // list is empty/unconfigured.
+  function mergeById(local, server){
+    const byId=new Map();
+    for(const r of local||[]){ if(r&&r.id) byId.set(String(r.id),r); }
+    for(const r of server||[]){ if(r&&r.id) byId.set(String(r.id),Object.assign({},byId.get(String(r.id))||{},r)); }
+    return [...byId.values()];
+  }
+  // A funded server dataset request becomes a board task contributors on
+  // any device can record for; unfunded/deleted requests never do.
+  function serverRequestToTask(r){
+    if(!r||r.status!=='funded') return null;
+    return {id:r.id,requestId:r.id,title:r.title,prompt:r.description,
+      language:r.language,type:r.type,region:'Cross-device dataset request',
+      pay:Number(r.payPerClip),status:'open',demo:false,server:true,mine:Boolean(r.mine)};
+  }
+  function mergeBoardTasks(demoTasks, serverRequests, localRequests){
+    const server=(serverRequests||[]).map(serverRequestToTask).filter(Boolean);
+    const local=(localRequests||[])
+      .filter(r=>r&&r.status==='funded'&&!server.some(t=>t.id===r.id))
+      .map(r=>({id:r.id,requestId:r.id,title:r.title,prompt:r.description||'',
+        language:r.language,type:r.type,region:'Saved on this device',
+        pay:Number(r.payPerClip),status:'open',demo:false,server:false,local:true}));
+    return mergeById([...(demoTasks||[]),...local],server);
+  }
+  // Own refunds: server queue records merge over local ones by paymentId
+  // (then itemId); local title is preserved, server status wins.
+  function mergeRefunds(local, server){
+    const out=(local||[]).map(r=>Object.assign({},r));
+    for(const s of server||[]){
+      const i=out.findIndex(r=>(s.paymentId&&r.paymentId===s.paymentId)||
+        (s.itemId&&r.itemId===s.itemId));
+      const mapped={id:(i>=0&&out[i].id)||('refund-'+(s.paymentId||s.itemId||s.id)),
+        itemId:s.itemId,paymentId:s.paymentId,amount:s.amount,
+        txid:s.txid||(i>=0?out[i].txid:null),
+        status:s.refundStatus||(s.status==='sent'?'refund_sent_automatic':'requested_pending_operator_payout'),
+        queueStatus:s.status,attempts:s.attempts,code:s.code,server:true};
+      if(i>=0) out[i]=Object.assign({},out[i],mapped); else out.unshift(mapped);
+    }
+    return out;
+  }
+  return {mergeById,serverRequestToTask,mergeBoardTasks,mergeRefunds,networkSwitcher,isSandboxHost,isPiNetHost,detectPiBrowserContext,authUiState,MAINNET_PINET_HOST,TESTNET_PINET_HOST,LANGUAGES,TASK_TYPES,CONSENT_TIERS,BANNED,FEE_RATE,filterTasks,safetyCheck,validateConsent,validateSample,validateRequest,datasetCost,contributorPayout,reputation,canTransition,canDeleteLocalRequest,refundOnDelete};
 });

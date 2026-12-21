@@ -86,6 +86,7 @@ async function executePayout({ config, input, deps }) {
   const seed = String(env.PI_WALLET_SEED || '').trim();
   if (!seed) throw fail(503, 'outgoing_wallet_not_configured',
     'Outgoing app wallet seed (PI_WALLET_SEED) is not configured for this environment. Payout not created.');
+  if (!stellar) throw fail(503, 'payout_engine_unavailable', 'Payout signing library unavailable. Payout not created.');
   let keypair;
   try { keypair = stellar.Keypair.fromSecret(seed); }
   catch (e) { throw fail(503, 'outgoing_wallet_seed_invalid', 'Outgoing app wallet seed is not a valid Pi secret seed. Payout not created.'); }
@@ -239,29 +240,43 @@ function makePayoutHandler(config, depsOverride) {
       return json(res, 400, { error: 'idempotencyKey required (8-64 chars: letters, digits, : _ -). Reuse the same key on retry so a payout can never double-send.' });
     }
     const kind = body.kind === 'refund' ? `${config.kind}_refund` : config.kind;
-    try {
-      const deps = depsOverride || {
-        pi: require('./_pi').pi,
-        stellar: require('@stellar/stellar-sdk'),
-        env,
-      };
-      const result = await serialized(() => executePayout({
-        config, deps, input: { itemId: String(itemId), amount, uid: String(uid), idempotencyKey, kind },
-      }));
+    let stellar = null;
+    try { stellar = require('@stellar/stellar-sdk'); } catch (e) { /* blocked payout below */ }
+    const deps = depsOverride || { pi: require('./_pi').pi, stellar, env };
+    // Durable queue record (api/_queue.js) when the store is configured;
+    // logs-only fallback otherwise. A queue record already sent is
+    // never executed again; uid stays server-only inside the record.
+    const store = require('./_store').storeFromDeps(depsOverride, env);
+    const queue = require('./_queue');
+    const outcome = await queue.attemptQueued(store, {
+      type: body.kind === 'refund' ? 'refund' : 'payout', kind,
+      itemId: String(itemId), paymentId: body.paymentId ? String(body.paymentId) : null,
+      amount, uid: String(uid), idempotencyKey, sentCode: 'payout_sent',
+    }, () => serialized(() => executePayout({
+      config, deps, input: { itemId: String(itemId), amount, uid: String(uid), idempotencyKey, kind },
+    })), depsOverride && depsOverride.now);
+    if (outcome.ok) {
+      const result = outcome.result;
       await require('./_admin').emitAdminAlert('payout_sent', {
         app: config.app, amount, paymentId: result.paymentId,
         code: 'payout_sent', network: result.network, kind,
       }, (depsOverride && depsOverride.alertDeps) || { env }).catch(() => {});
-      return json(res, 200, result);
-    } catch (e) {
-      await require('./_admin').emitAdminAlert('payout_pending', {
-        app: config.app, amount, paymentId: (e.extra && e.extra.paymentId) || null,
-        code: e.code || 'payout_failed',
-        network: (e.extra && e.extra.network) || null, kind,
-      }, (depsOverride && depsOverride.alertDeps) || { env }).catch(() => {});
-      return json(res, e.status || 500, Object.assign(
-        { error: e.message, code: e.code || 'payout_failed', payoutSent: false }, e.extra || {}));
+      return json(res, 200, Object.assign({}, result, {
+        ok: true, payoutSent: true, amount, alreadySent: outcome.alreadySent,
+        stored: outcome.stored, storeConfigured: outcome.configured,
+        queue: queue.publicQueueRecord(outcome.record),
+      }));
     }
+    const e = outcome.error;
+    await require('./_admin').emitAdminAlert('payout_pending', {
+      app: config.app, amount, paymentId: (e.extra && e.extra.paymentId) || null,
+      code: e.code || 'payout_failed',
+      network: (e.extra && e.extra.network) || null, kind,
+    }, (depsOverride && depsOverride.alertDeps) || { env }).catch(() => {});
+    return json(res, e.status || 500, Object.assign(
+      { error: e.message, code: e.code || 'payout_failed', payoutSent: false,
+        stored: outcome.stored, storeConfigured: outcome.configured,
+        queue: queue.publicQueueRecord(outcome.record) }, e.extra || {}));
   };
 }
 
