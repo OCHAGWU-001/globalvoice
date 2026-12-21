@@ -77,11 +77,16 @@
   }
   const TRANSITIONS = {open:['recorded','cancelled'], recorded:['in_review','open'], in_review:['approved','rejected'], approved:['paid'], paid:[], rejected:['open'], cancelled:[]};
   function canTransition(from,to){ return (TRANSITIONS[from]||[]).includes(to); }
+  function canDeleteLocalRequest(r, username){
+    if(!r || !/^req-/.test(String(r.id||''))) return false;
+    if(r.owner && username && r.owner!==username) return false;
+    return true;
+  }
   // Pi Testnet sandbox detection: staging/sandbox hostnames, localhost, or ?sandbox.
   // Production hostnames contain none of these markers and stay sandbox:false.
   function isSandboxHost(hostname, search){
     const h=String(hostname||'').toLowerCase();
     return h==='localhost'||h==='127.0.0.1'||h.includes('sandbox')||h.includes('staging')||new URLSearchParams(search||'').has('sandbox');
   }
-  return {isSandboxHost,LANGUAGES,TASK_TYPES,CONSENT_TIERS,BANNED,FEE_RATE,filterTasks,safetyCheck,validateConsent,validateSample,validateRequest,datasetCost,contributorPayout,reputation,canTransition};
+  return {isSandboxHost,LANGUAGES,TASK_TYPES,CONSENT_TIERS,BANNED,FEE_RATE,filterTasks,safetyCheck,validateConsent,validateSample,validateRequest,datasetCost,contributorPayout,reputation,canTransition,canDeleteLocalRequest};
 });
