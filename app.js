@@ -298,7 +298,7 @@ function fundDataset(amount, f, requestId){
   };
 
   renderMyRequests();
-  if(L.isSandboxHost(location.hostname, location.search)){document.title='[TESTNET] '+document.title;const b=document.createElement('div');b.textContent='🧪 Pi Testnet staging — free test Pi only, no real Pi moves here.';b.style.cssText='background:#7c3aed;color:#fff;text-align:center;padding:8px;font-weight:700';document.body.prepend(b);}
+  const sandbox=L.isSandboxHost(location.hostname, location.search);{const sw=L.networkSwitcher(sandbox);if(sandbox)document.title='[TESTNET] '+document.title;const b=document.createElement('div');b.style.cssText='background:'+(sandbox?'#7c3aed':'#4c1d95')+';color:#fff;text-align:center;padding:8px;font-weight:700';b.append(document.createTextNode(sw.label+' '));const a=document.createElement('a');a.href=sw.href;a.textContent=sw.linkText;a.style.cssText='color:#fff;text-decoration:underline';b.append(a);document.body.prepend(b);const sb=document.querySelector('#piSignInBtn');if(sb){sb.textContent=sw.signInLabel;sb.title='Sign in with your Pi account on '+sw.network+' (web, outside Pi Browser). Same Pi username; network is set by this separate app.';}}
   // Pi auth
   $('authBtn').onclick = async () => {
     if (!window.Pi){ $('modeNote').textContent='Open this app inside Pi Browser to sign in with Pi. Demo mode: no real Pi moves.'; return; }
