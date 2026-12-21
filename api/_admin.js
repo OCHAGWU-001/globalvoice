@@ -124,9 +124,12 @@ function paymentSummary(p) {
 // reports whether the optional Upstash record store is configured and
 // the refund/payout queue counts (counts only, never queue records).
 function makeAdminStatusHandler(config, depsOverride) {
+  const { createLimiter, guard } = require('./_guard');
+  const ipLimiter = createLimiter({ limit: 60, windowMs: 60000 });
   return async (req, res) => {
     const { pi, json } = (depsOverride && depsOverride.piJson) || require('./_pi');
     if (!['GET', 'POST'].includes(req.method)) return json(res, 405, { error: 'GET or POST only' });
+    if (!guard(req, res, json, { limiter: ipLimiter })) return;
     const env = (depsOverride && depsOverride.env) || process.env;
     if (!adminOk(req, env)) return json(res, 403, { error: 'Admin status requires the admin secret.' });
     const network = networkOf(env);
@@ -142,7 +145,7 @@ function makeAdminStatusHandler(config, depsOverride) {
         upstashStoreConfigured: require('./_store').storeConfigured(env),
       },
       store: { configured: false, provider: null, code: 'store_not_configured' },
-      queue: { configured: false, counts: null, pendingAmountPi: null, code: 'store_not_configured' },
+      queue: { configured: false, counts: null, pendingAmountPi: null, code: 'store_not_configured', truncated: false },
       outgoing: {
         configured: Boolean(String(env.PI_WALLET_SEED || '').trim()),
         seedValid: false,
@@ -195,7 +198,7 @@ function makeAdminStatusHandler(config, depsOverride) {
     } catch (e) {
       out.store.code = (e && e.code) || 'store_unavailable';
       out.queue = { configured: out.store.configured, counts: null,
-        pendingAmountPi: null, code: out.store.code };
+        pendingAmountPi: null, code: out.store.code, truncated: false };
     }
     return json(res, 200, out);
   };

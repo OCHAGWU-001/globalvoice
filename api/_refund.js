@@ -13,16 +13,27 @@
 // (api/_queue.js) when the store is configured; logs-only otherwise.
 function makeRefundHandler(config, depsOverride) {
   const { emitAdminAlert } = require('./_admin');
+  const { createLimiter, guard, safeError } = require('./_guard');
+  const postIpLimiter = createLimiter({ limit: 30, windowMs: 60000 });
+  const postUidLimiter = createLimiter({ limit: 30, windowMs: 3600000 });
   return async (req, res) => {
     const { pi, json } = (depsOverride && depsOverride.piJson) || require('./_pi');
     if (req.method !== 'POST') return json(res, 405, { error: 'POST only' });
-    const token = (req.headers.authorization || '').replace('Bearer ', '');
-    if (!token) return json(res, 401, { error: 'Missing Pi access token' });
+    if (!guard(req, res, json, { limiter: postIpLimiter })) return;
+    const token = String(req.headers.authorization || '').replace(/^Bearer\s+/i, '').trim();
+    if (!token || token.length > 4096) return json(res, 401, { error: 'Missing Pi access token' });
     const { itemId, paymentId, amount } = req.body || {};
-    if (!paymentId) return json(res, 400, { error: 'paymentId required' });
+    // Strict id shape + URL-encoding: a crafted paymentId must never
+    // traverse to a different Pi Platform API path with the server key.
+    if (!/^[A-Za-z0-9_-]{1,128}$/.test(String(paymentId || '')))
+      return json(res, 400, { error: 'valid paymentId required' });
+    if (itemId !== undefined && itemId !== null &&
+        !/^[A-Za-z0-9:_-]{1,128}$/.test(String(itemId)))
+      return json(res, 400, { error: 'valid itemId required' });
     try {
       const me = await pi('/me', { method: 'GET', token });
-      const payment = await pi(`/payments/${paymentId}`, { method: 'GET' });
+      if (!guard(req, res, json, { limiter: postUidLimiter, key: 'uid:' + me.uid, maxBody: false })) return;
+      const payment = await pi(`/payments/${encodeURIComponent(paymentId)}`, { method: 'GET' });
       if (payment.direction !== 'user_to_app') return json(res, 400, { error: 'Not a user-to-app payment' });
       if (payment.user_uid !== me.uid) return json(res, 403, { error: 'Payment belongs to a different user' });
       if (!payment.metadata || payment.metadata.kind !== config.fundingKind)
@@ -83,7 +94,8 @@ function makeRefundHandler(config, depsOverride) {
         network: payment.network || null, code: e.code || 'automatic_refund_blocked',
         queue: queue.publicQueueRecord(outcome.record),
         note: `Automatic refund approved but not sent yet: ${e.message} Tap "Approve automatic refund" to retry once the outgoing wallet is ready; retrying can never double-pay.` });
-    } catch (e) { return json(res, e.status || 500, { error: e.message }); }
+    } catch (e) { const safe = safeError(e);
+      return json(res, safe.status, { error: safe.error, code: safe.code }); }
   };
 }
 module.exports = { makeRefundHandler };

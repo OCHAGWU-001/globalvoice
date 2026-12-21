@@ -16,6 +16,16 @@
 const crypto = require('crypto');
 
 const STORE_TIMEOUT_MS = 3000;
+// Command-budget guards for the shared free Upstash database (monthly
+// command cap shared across apps/environments): every list is 2 Redis
+// commands regardless of size (ZREVRANGE + one MGET), records and index
+// counts are capped, and list sizes are bounded. Financial records
+// (queue/contributions/requests) intentionally have NO TTL: expiring a
+// sent queue record would break payout idempotency.
+const MAX_RECORD_BYTES = 16384;
+const MAX_INDEXES = 8;
+const MAX_LIST_LIMIT = 100;
+const MAX_LIST_QUERIES = 25;
 const fallbackLogged = new Set();
 
 function networkOf(env) {
@@ -118,26 +128,102 @@ function createStore(deps) {
     return data.map(x => x.result);
   }
 
-  // put(collection, record, indexes): record.id required; indexes is a list
-  // of {name, value?} — a main time-ordered index is always maintained.
-  async function put(collection, record, indexes) {
+  function validIndexes(indexes) {
+    const out = [];
+    for (const ix of indexes || []) {
+      if (out.length >= MAX_INDEXES) break;
+      if (ix && /^[a-z][a-z0-9_-]{0,31}$/.test(String(ix.name || '')) &&
+          ix.value !== undefined && ix.value !== null && ix.value !== '') {
+        out.push({ name: String(ix.name), value: ix.value });
+      }
+    }
+    return out;
+  }
+  function serialize(record) {
+    let raw;
+    try { raw = JSON.stringify(record); } catch (e) { return null; }
+    return raw && raw.length <= MAX_RECORD_BYTES ? raw : null;
+  }
+  function indexCmds(col, id, score, indexes, previousIndexes) {
+    const cmds = [['ZADD', indexKey(col, 'all'), String(score), id]];
+    const current = validIndexes(indexes);
+    for (const ix of current) {
+      cmds.push(['ZADD', indexKey(col, ix.name, ix.value), String(score), id]);
+    }
+    // Remove stale index memberships (e.g. status pending -> sent) so
+    // status/owner indexes neither grow forever nor return stale rows.
+    for (const prev of validIndexes(previousIndexes)) {
+      const stillCurrent = current.some(ix => ix.name === prev.name &&
+        String(ix.value) === String(prev.value));
+      if (!stillCurrent) cmds.push(['ZREM', indexKey(col, prev.name, prev.value), id]);
+    }
+    return cmds;
+  }
+
+  // put(collection, record, indexes, opts): record.id required; indexes
+  // is a list of {name, value?} — a main time-ordered index is always
+  // maintained. opts.previousIndexes removes stale memberships.
+  // Commands: 1 SET + 1 ZADD per index (+1 ZREM per stale index).
+  async function put(collection, record, indexes, opts) {
+    const col = cleanCollection(collection);
+    const id = record && cleanId(record.id);
+    const raw = id ? serialize(record) : null;
+    if (!col || !id || !raw) return { configured, stored: false, code: 'store_invalid_record' };
+    if (!configured) { logFallback(col, 'store_not_configured'); return { configured: false, stored: false, code: 'store_not_configured' }; }
+    const score = Date.parse(record.createdAt || '') || Date.now();
+    const cmds = [['SET', recordKey(col, id), raw],
+      ...indexCmds(col, id, score, indexes, opts && opts.previousIndexes)];
+    try {
+      await commands(cmds);
+      return { configured: true, stored: true, code: null };
+    } catch (e) {
+      logFallback(col, e.code || 'store_unavailable');
+      return { configured: true, stored: false, code: e.code || 'store_unavailable' };
+    }
+  }
+
+  // create(): insert only if absent (SET NX), so concurrent creates of
+  // the same id cannot overwrite each other (ownership/idempotency
+  // races). Returns exists:true when another writer won; the caller
+  // re-reads and applies its own ownership rules. If indexing fails
+  // after the SET, the record is deleted again so a retry can redo it
+  // cleanly instead of leaving an unindexed orphan.
+  async function create(collection, record, indexes) {
+    const col = cleanCollection(collection);
+    const id = record && cleanId(record.id);
+    const raw = id ? serialize(record) : null;
+    if (!col || !id || !raw) return { configured, created: false, exists: false, stored: false, code: 'store_invalid_record' };
+    if (!configured) { logFallback(col, 'store_not_configured'); return { configured: false, created: false, exists: false, stored: false, code: 'store_not_configured' }; }
+    const score = Date.parse(record.createdAt || '') || Date.now();
+    try {
+      const [setResult] = await commands([['SET', recordKey(col, id), raw, 'NX']]);
+      if (setResult !== 'OK') {
+        return { configured: true, created: false, exists: true, stored: true, code: null };
+      }
+      try {
+        await commands(indexCmds(col, id, score, indexes));
+      } catch (e) {
+        await commands([['DEL', recordKey(col, id)]]).catch(() => {});
+        throw e;
+      }
+      return { configured: true, created: true, exists: false, stored: true, code: null };
+    } catch (e) {
+      logFallback(col, e.code || 'store_unavailable');
+      return { configured: true, created: false, exists: false, stored: false, code: e.code || 'store_unavailable' };
+    }
+  }
+
+  // indexRecord(): (re)add index memberships without touching the
+  // record itself — self-heals a record whose indexing was interrupted,
+  // with no risk of reverting a newer record version.
+  async function indexRecord(collection, record, indexes) {
     const col = cleanCollection(collection);
     const id = record && cleanId(record.id);
     if (!col || !id) return { configured, stored: false, code: 'store_invalid_record' };
-    if (!configured) { logFallback(col, 'store_not_configured'); return { configured: false, stored: false, code: 'store_not_configured' }; }
+    if (!configured) return { configured: false, stored: false, code: 'store_not_configured' };
     const score = Date.parse(record.createdAt || '') || Date.now();
-    const cmds = [
-      ['SET', recordKey(col, id), JSON.stringify(record)],
-      ['ZADD', indexKey(col, 'all'), String(score), id],
-    ];
-    for (const ix of indexes || []) {
-      if (ix && /^[a-z][a-z0-9_-]{0,31}$/.test(String(ix.name || '')) &&
-          ix.value !== undefined && ix.value !== null && ix.value !== '') {
-        cmds.push(['ZADD', indexKey(col, ix.name, ix.value), String(score), id]);
-      }
-    }
     try {
-      await commands(cmds);
+      await commands(indexCmds(col, id, score, indexes));
       return { configured: true, stored: true, code: null };
     } catch (e) {
       logFallback(col, e.code || 'store_unavailable');
@@ -161,32 +247,106 @@ function createStore(deps) {
     }
   }
 
-  // list(collection, {indexName, indexValue, limit}) newest first.
-  async function list(collection, opts) {
-    const o = opts || {};
+  // listMany(collection, queries): newest-first records for several
+  // indexes in ONE pipeline of ZREVRANGEs plus ONE MGET — k+1 Redis
+  // commands total, never one GET per record. Ids are deduped across
+  // queries. `truncated` is true when any query hit its limit.
+  async function listMany(collection, queries) {
     const col = cleanCollection(collection);
-    if (!col) return { configured, records: [], code: 'store_invalid_record' };
-    if (!configured) { logFallback(col, 'store_not_configured'); return { configured: false, records: [], code: 'store_not_configured' }; }
-    const limit = Math.min(Math.max(Number(o.limit) || 100, 1), 500);
-    const key = o.indexName ? indexKey(col, o.indexName, o.indexValue) : indexKey(col, 'all');
+    if (!col) return { configured, records: [], code: 'store_invalid_record', truncated: false };
+    if (!configured) { logFallback(col, 'store_not_configured'); return { configured: false, records: [], code: 'store_not_configured', truncated: false }; }
+    const qs = (Array.isArray(queries) ? queries : []).slice(0, MAX_LIST_QUERIES).map(q => {
+      const o = q || {};
+      const name = o.indexName ? String(o.indexName) : 'all';
+      return {
+        key: /^[a-z][a-z0-9_-]{0,31}$/.test(name)
+          ? indexKey(col, name, o.indexName ? o.indexValue : undefined) : null,
+        limit: Math.min(Math.max(Number(o.limit) || MAX_LIST_LIMIT, 1), MAX_LIST_LIMIT),
+      };
+    }).filter(q => q.key);
+    if (!qs.length) return { configured: true, records: [], code: null, truncated: false };
     try {
-      const [ids] = await commands([['ZREVRANGE', key, '0', String(limit - 1)]]);
-      const clean = (Array.isArray(ids) ? ids : []).map(cleanId).filter(Boolean);
-      if (!clean.length) return { configured: true, records: [], code: null };
-      const raws = await commands(clean.map(id => ['GET', recordKey(col, id)]));
+      const idLists = await commands(
+        qs.map(q => ['ZREVRANGE', q.key, '0', String(q.limit - 1)]));
+      let truncated = false;
+      const seen = new Set(); const ids = [];
+      idLists.forEach((list, i) => {
+        const clean = (Array.isArray(list) ? list : []).map(cleanId).filter(Boolean);
+        if (clean.length >= qs[i].limit) truncated = true;
+        for (const id of clean) if (!seen.has(id)) { seen.add(id); ids.push(id); }
+      });
+      if (!ids.length) return { configured: true, records: [], code: null, truncated };
+      const [raws] = await commands([['MGET', ...ids.map(id => recordKey(col, id))]]);
       const records = [];
-      for (const raw of raws) {
+      for (const raw of (Array.isArray(raws) ? raws : [])) {
         if (!raw) continue;
         try { records.push(JSON.parse(raw)); } catch (e) { /* skip corrupt */ }
       }
-      return { configured: true, records, code: null };
+      return { configured: true, records, code: null, truncated };
     } catch (e) {
       logFallback(col, e.code || 'store_unavailable');
-      return { configured: true, records: [], code: e.code || 'store_unavailable' };
+      return { configured: true, records: [], code: e.code || 'store_unavailable', truncated: false };
     }
   }
 
-  return { configured, namespace, put, get, list, recordKey, indexKey };
+  // list(collection, {indexName, indexValue, limit}) newest first.
+  // Exactly 2 Redis commands (1 when the index is empty).
+  async function list(collection, opts) {
+    const o = opts || {};
+    return listMany(collection,
+      [{ indexName: o.indexName, indexValue: o.indexValue, limit: o.limit }]);
+  }
+
+  // Distributed lock (SET NX PX + compare-and-delete release) so payout
+  // execution is serialized across serverless instances, not just
+  // within one process. Waiting polls with backoff and is bounded;
+  // callers fail closed (payout pending, never executed unlocked) when
+  // the lock cannot be acquired while the store is configured.
+  async function acquireLock(name, opts) {
+    const o = opts || {};
+    const lockName = /^[a-z][a-z0-9_-]{0,31}$/.test(String(name || '')) ? String(name) : null;
+    if (!lockName) return { acquired: false, code: 'lock_invalid', release: async () => {} };
+    if (!configured) return { acquired: false, code: 'store_not_configured', release: async () => {} };
+    const ttlMs = Math.min(Math.max(Number(o.ttlMs) || 90000, 1000), 300000);
+    const waitMs = Math.min(Math.max(Number(o.waitMs) || 0, 0), 30000);
+    const token = crypto.randomBytes(16).toString('hex');
+    const key = `${prefix}:lock:${lockName}`;
+    const deadline = Date.now() + waitMs;
+    let delay = 100;
+    for (;;) {
+      let result;
+      try {
+        [result] = await commands([['SET', key, token, 'NX', 'PX', String(ttlMs)]]);
+      } catch (e) {
+        logFallback('lock', e.code || 'store_unavailable');
+        return { acquired: false, code: e.code || 'store_unavailable', release: async () => {} };
+      }
+      if (result === 'OK') {
+        let released = false;
+        return { acquired: true, code: null, release: async () => {
+          if (released) return; released = true;
+          try {
+            await commands([['EVAL',
+              "if redis.call('get',KEYS[1])==ARGV[1] then return redis.call('del',KEYS[1]) else return 0 end",
+              '1', key, token]]);
+          } catch (e) {
+            // Fallback compare-and-delete; TTL expiry is the backstop.
+            try {
+              const [current] = await commands([['GET', key]]);
+              if (current === token) await commands([['DEL', key]]);
+            } catch (e2) { /* TTL expiry */ }
+          }
+        } };
+      }
+      if (Date.now() >= deadline) {
+        return { acquired: false, code: 'lock_busy', release: async () => {} };
+      }
+      await new Promise(r => setTimeout(r, Math.min(delay, Math.max(0, deadline - Date.now()))));
+      delay = Math.min(delay * 2, 1000);
+    }
+  }
+
+  return { configured, namespace, put, create, indexRecord, get, list, listMany, acquireLock, recordKey, indexKey };
 }
 
 // Resolve a store from handler deps: an injected store wins (tests), then
@@ -197,4 +357,4 @@ function storeFromDeps(depsOverride, env) {
   return createStore({ env: env || (depsOverride && depsOverride.env) || process.env });
 }
 
-module.exports = { createStore, storeFromDeps, storeConfigured, storeEnv, networkOf, hashValue, cleanId, STORE_TIMEOUT_MS };
+module.exports = { createStore, storeFromDeps, storeConfigured, storeEnv, networkOf, hashValue, cleanId, STORE_TIMEOUT_MS, MAX_RECORD_BYTES, MAX_LIST_LIMIT };

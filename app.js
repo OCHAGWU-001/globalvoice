@@ -9,17 +9,20 @@
   let myRequests = [];
   try{ myRequests = JSON.parse(localStorage.getItem('gv_requests')||'[]'); if(!Array.isArray(myRequests)) myRequests=[]; }catch(e){ myRequests=[]; }
   const esc = s => String(s||'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-  const saveRequests = () => localStorage.setItem('gv_requests', JSON.stringify(myRequests));
+  // Local arrays are capped so a long-lived device profile cannot grow
+  // localStorage/rendering without bound (server lists are capped too).
+  const LOCAL_CAP = 200;
+  const saveRequests = () => { myRequests = myRequests.slice(0, LOCAL_CAP); localStorage.setItem('gv_requests', JSON.stringify(myRequests)); };
   let refundRequests = [];
   try{ refundRequests = JSON.parse(localStorage.getItem('gv_refund_requests')||'[]'); if(!Array.isArray(refundRequests)) refundRequests=[]; }catch(e){ refundRequests=[]; }
-  const saveRefunds = () => localStorage.setItem('gv_refund_requests', JSON.stringify(refundRequests));
+  const saveRefunds = () => { refundRequests = refundRequests.slice(0, LOCAL_CAP); localStorage.setItem('gv_refund_requests', JSON.stringify(refundRequests)); };
   // Cross-device server records (api/_records.js). When the server store
   // is not configured/unreachable these stay empty and local/demo records
   // are the fallback — merging never drops a local record.
   let serverRequests=[], serverContributions=[], storeConfigured=false, boardTasks=[];
   let localContributions=[];
   try{ localContributions=JSON.parse(localStorage.getItem('gv_contributions')||'[]'); if(!Array.isArray(localContributions)) localContributions=[]; }catch(e){ localContributions=[]; }
-  const saveLocalContributions=()=>localStorage.setItem('gv_contributions',JSON.stringify(localContributions));
+  const saveLocalContributions=()=>{ localContributions=localContributions.slice(0,LOCAL_CAP); localStorage.setItem('gv_contributions',JSON.stringify(localContributions)); };
   async function apiFetch(path,opts){
     const ctrl=(typeof AbortController!=='undefined')?new AbortController():null;
     const timer=ctrl?setTimeout(()=>ctrl.abort(),10000):null;
@@ -27,7 +30,16 @@
       return await fetch(path,Object.assign({},opts||{},{headers:Object.assign({'Content-Type':'application/json'},accessToken?{Authorization:`Bearer ${accessToken}`}:{},(opts&&opts.headers)||{}),signal:ctrl?ctrl.signal:undefined}));
     } finally { if(timer) clearTimeout(timer); }
   }
-  async function fetchServerData(){
+  // Concurrent refresh triggers (sign-in sync, post-submit, approve)
+  // share one in-flight refresh instead of tripling the API/Redis
+  // reads; a refresh after the previous one finished runs normally.
+  let fetchServerDataInFlight = null;
+  function fetchServerData(){
+    if(fetchServerDataInFlight) return fetchServerDataInFlight;
+    fetchServerDataInFlight = fetchServerDataOnce().finally(()=>{ fetchServerDataInFlight=null; });
+    return fetchServerDataInFlight;
+  }
+  async function fetchServerDataOnce(){
     try{
       const res=await apiFetch('/api/dataset-requests');
       if(res.ok){ const data=await res.json(); storeConfigured=Boolean(data.configured);
@@ -54,10 +66,12 @@
   let syncedLocal=false;
   async function syncLocalRecords(){
     if(syncedLocal||!accessToken) return; syncedLocal=true;
-    for(const r of myRequests.filter(x=>x.status==='funded'&&x.funding&&x.funding.paymentId&&!x.server)){
+    // Bounded per sign-in so a large local backlog cannot burst the
+    // API/Redis command budget; the rest sync on a later sign-in.
+    for(const r of myRequests.filter(x=>x.status==='funded'&&x.funding&&x.funding.paymentId&&!x.server).slice(0,25)){
       try{ await apiFetch('/api/dataset-requests',{method:'POST',body:JSON.stringify({id:r.id,title:r.title,description:r.description||r.title,language:r.language,type:r.type,tier:r.tier||'asr',clips:r.clips,payPerClip:r.payPerClip,noIdentify:true,noCloning:true,paymentId:r.funding.paymentId})}); }catch(e){}
     }
-    for(const c of localContributions.filter(x=>!x.server)){
+    for(const c of localContributions.filter(x=>!x.server).slice(0,25)){
       try{ const res=await apiFetch('/api/contributions',{method:'POST',body:JSON.stringify(c.payload||c)});
         if(res.ok){ const data=await res.json(); if(data.stored){ c.server=true; } } }catch(e){}
     }
