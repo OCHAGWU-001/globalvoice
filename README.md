@@ -33,7 +33,7 @@ See [RESEARCH.md](RESEARCH.md) for sources and decisions.
 npm test          # node --test, logic + consent/safety rules
 npm start         # static preview on :8000 (demo mode)
 ```
-Deploy: Vercel Hobby (vercel.json + serverless `api/` ready), domain must not start with "pi" (globalvoice-ten.vercel.app). Env vars: `PI_API_KEY`, `ADMIN_SECRET`, optional `UPSTASH_REDIS_REST_URL`/`UPSTASH_REDIS_REST_TOKEN` (separate Production/Preview databases) — hosting env only, never committed. See `.env.example`. Add Developer Portal `validation-key.txt`, set `sandbox:false` for production.
+Deploy: Vercel Hobby (vercel.json + serverless `api/` ready), domain must not start with "pi" (globalvoice-ten.vercel.app). Env vars: `PI_API_KEY`, `ADMIN_SECRET`, optional `UPSTASH_REDIS_REST_URL`/`UPSTASH_REDIS_REST_TOKEN` (the Vercel Marketplace aliases `KV_REST_API_URL` + `KV_REST_API_TOKEN` are also accepted) (separate Production/Preview databases) — hosting env only, never committed. See `.env.example`. Add Developer Portal `validation-key.txt`, set `sandbox:false` for production.
 
 ## Structure
 `index.html` UI · `app.js` flows + Pi SDK · `logic.js` pure rules (tested) · `api/` Pi Platform serverless · `privacy.html`/`terms.html` · `SUBMISSION.md` pitch + demo script

@@ -39,6 +39,6 @@ Server records are implemented in `api/_store.js` (Upstash Redis REST, JSON reco
 
 1. In Upstash, create **two separate Redis databases**: e.g. `globalvoice-mainnet` and `globalvoice-testnet`. Never share one database between networks.
 2. For each database, open its **REST API** section and copy its REST URL and REST token.
-3. In Vercel project `globalvoice` → Settings → Environment Variables, add for **Production** only: `UPSTASH_REDIS_REST_URL` + `UPSTASH_REDIS_REST_TOKEN` from `globalvoice-mainnet`; add for **Preview** only: the same two names from `globalvoice-testnet`. (The sandbox/Testnet deployment is a Preview deployment.)
+3. In Vercel project `globalvoice` → Settings → Environment Variables, add for **Production** only: `UPSTASH_REDIS_REST_URL` + `UPSTASH_REDIS_REST_TOKEN` (the Vercel Marketplace aliases `KV_REST_API_URL` + `KV_REST_API_TOKEN` are also accepted) from `globalvoice-mainnet`; add for **Preview** only: the same two names from `globalvoice-testnet`. (The sandbox/Testnet deployment is a Preview deployment.)
 4. Redeploy Production (main branch) and Preview (staging branch) so both pick up the new env.
 5. Verify: `GET /api/admin/status` with the `x-admin-secret` header shows `store.configured:true`, `config.upstashStoreConfigured:true` and `queue.counts` on each deployment (Mainnet vs Testnet counts are independent); without the secret it still returns 403. Then fund a request on one device and confirm it appears on another.

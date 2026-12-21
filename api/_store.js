@@ -1,6 +1,7 @@
 'use strict';
 // Optional server record store: Upstash Redis over its REST API
-// (UPSTASH_REDIS_REST_URL + UPSTASH_REDIS_REST_TOKEN, server env only).
+// (UPSTASH_REDIS_REST_URL + UPSTASH_REDIS_REST_TOKEN, or the Vercel
+// Marketplace aliases KV_REST_API_URL + KV_REST_API_TOKEN; server env only).
 //
 // Graceful logs-only fallback: when the env vars are unset/invalid, or
 // Upstash times out/errors, every operation reports configured/stored
@@ -34,6 +35,26 @@ function cleanCollection(v) {
   return /^[a-z][a-z0-9_-]{0,31}$/.test(s) ? s : null;
 }
 
+// Env names: UPSTASH_REDIS_REST_URL/TOKEN, or the Vercel Marketplace
+// aliases KV_REST_API_URL/KV_REST_API_TOKEN (injected by the Upstash
+// integration). UPSTASH_* wins when both are set; a mixed pair also works.
+function storeEnv(env) {
+  const e = env || {};
+  return {
+    url: String(e.UPSTASH_REDIS_REST_URL || e.KV_REST_API_URL || '').trim(),
+    token: String(e.UPSTASH_REDIS_REST_TOKEN || e.KV_REST_API_TOKEN || '').trim(),
+  };
+}
+function storeConfigured(env) {
+  const { url, token } = storeEnv(env);
+  if (!url || !token) return false;
+  try {
+    const parsed = new URL(url);
+    const local = ['localhost', '127.0.0.1', '::1'].includes(parsed.hostname);
+    return parsed.protocol === 'https:' || (local && parsed.protocol === 'http:');
+  } catch (e) { return false; }
+}
+
 function createStore(deps) {
   const d = deps || {};
   const env = d.env || process.env;
@@ -41,8 +62,9 @@ function createStore(deps) {
   const timeoutMs = d.timeoutMs || STORE_TIMEOUT_MS;
   const fetchImpl = d.fetch || global.fetch;
   const namespace = d.namespace || networkOf(env);
-  const url = String(env.UPSTASH_REDIS_REST_URL || '').trim().replace(/\/+$/, '');
-  const token = String(env.UPSTASH_REDIS_REST_TOKEN || '').trim();
+  const resolved = storeEnv(env);
+  const url = resolved.url.replace(/\/+$/, '');
+  const token = resolved.token;
   let parsed = null;
   try { parsed = url ? new URL(url) : null; } catch (e) { parsed = null; }
   const local = parsed && ['localhost', '127.0.0.1', '::1'].includes(parsed.hostname);
@@ -175,4 +197,4 @@ function storeFromDeps(depsOverride, env) {
   return createStore({ env: env || (depsOverride && depsOverride.env) || process.env });
 }
 
-module.exports = { createStore, storeFromDeps, networkOf, hashValue, cleanId, STORE_TIMEOUT_MS };
+module.exports = { createStore, storeFromDeps, storeConfigured, storeEnv, networkOf, hashValue, cleanId, STORE_TIMEOUT_MS };
