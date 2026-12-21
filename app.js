@@ -13,6 +13,81 @@
   let refundRequests = [];
   try{ refundRequests = JSON.parse(localStorage.getItem('gv_refund_requests')||'[]'); if(!Array.isArray(refundRequests)) refundRequests=[]; }catch(e){ refundRequests=[]; }
   const saveRefunds = () => localStorage.setItem('gv_refund_requests', JSON.stringify(refundRequests));
+  // Cross-device server records (api/_records.js). When the server store
+  // is not configured/unreachable these stay empty and local/demo records
+  // are the fallback — merging never drops a local record.
+  let serverRequests=[], serverContributions=[], storeConfigured=false, boardTasks=[];
+  let localContributions=[];
+  try{ localContributions=JSON.parse(localStorage.getItem('gv_contributions')||'[]'); if(!Array.isArray(localContributions)) localContributions=[]; }catch(e){ localContributions=[]; }
+  const saveLocalContributions=()=>localStorage.setItem('gv_contributions',JSON.stringify(localContributions));
+  async function apiFetch(path,opts){
+    const ctrl=(typeof AbortController!=='undefined')?new AbortController():null;
+    const timer=ctrl?setTimeout(()=>ctrl.abort(),10000):null;
+    try{
+      return await fetch(path,Object.assign({},opts||{},{headers:Object.assign({'Content-Type':'application/json'},accessToken?{Authorization:`Bearer ${accessToken}`}:{},(opts&&opts.headers)||{}),signal:ctrl?ctrl.signal:undefined}));
+    } finally { if(timer) clearTimeout(timer); }
+  }
+  async function fetchServerData(){
+    try{
+      const res=await apiFetch('/api/dataset-requests');
+      if(res.ok){ const data=await res.json(); storeConfigured=Boolean(data.configured);
+        serverRequests=Array.isArray(data.requests)?data.requests:[];
+        const deletedIds=new Set(serverRequests.filter(r=>r.mine&&r.status==='deleted').map(r=>r.id));
+        if(deletedIds.size) myRequests=myRequests.filter(r=>!deletedIds.has(r.id));
+        const mine=serverRequests.filter(r=>r.mine&&r.status!=='deleted').map(r=>({id:r.id,title:r.title,description:r.description,language:r.language,type:r.type,tier:r.tier,clips:r.clips,payPerClip:r.payPerClip,owner:r.ownerUsername||user?.username||null,status:r.status,server:true,mine:true,funding:r.paymentId?{paymentId:r.paymentId,txid:r.txid,amount:r.amount}:null,created:r.createdAt}));
+        myRequests=L.mergeById(myRequests,mine); saveRequests();
+      }
+    }catch(e){ /* local/demo fallback */ }
+    if(accessToken){
+      try{
+        const res=await apiFetch('/api/contributions');
+        if(res.ok){ const data=await res.json(); serverContributions=Array.isArray(data.contributions)?data.contributions:[]; }
+      }catch(e){}
+      try{
+        const res=await apiFetch('/api/refunds');
+        if(res.ok){ const data=await res.json();
+          if(Array.isArray(data.refunds)&&data.refunds.length){ refundRequests=L.mergeRefunds(refundRequests,data.refunds); saveRefunds(); } }
+      }catch(e){}
+    }
+    render(); renderMyRequests(); renderContributions();
+  }
+  let syncedLocal=false;
+  async function syncLocalRecords(){
+    if(syncedLocal||!accessToken) return; syncedLocal=true;
+    for(const r of myRequests.filter(x=>x.status==='funded'&&x.funding&&x.funding.paymentId&&!x.server)){
+      try{ await apiFetch('/api/dataset-requests',{method:'POST',body:JSON.stringify({id:r.id,title:r.title,description:r.description||r.title,language:r.language,type:r.type,tier:r.tier||'asr',clips:r.clips,payPerClip:r.payPerClip,noIdentify:true,noCloning:true,paymentId:r.funding.paymentId})}); }catch(e){}
+    }
+    for(const c of localContributions.filter(x=>!x.server)){
+      try{ const res=await apiFetch('/api/contributions',{method:'POST',body:JSON.stringify(c.payload||c)});
+        if(res.ok){ const data=await res.json(); if(data.stored){ c.server=true; } } }catch(e){}
+    }
+    saveLocalContributions();
+    await fetchServerData();
+  }
+  function renderContributions(){
+    let box=$('myContributions');
+    if(!box){ box=document.createElement('div'); box.id='myContributions'; const anchor=$('myRequests')||$('reqForm'); anchor.after(box); }
+    const all=L.mergeById(localContributions,serverContributions);
+    if(!all.length){ box.innerHTML=''; return; }
+    box.innerHTML='<h3>Contributions</h3>'+all.map(c=>{
+      const label=c.status==='paid'?'Paid ✓':c.status==='approved_payout_blocked'?'Approved — payout pending/blocked, not sent yet':c.status==='in_review'?'In review':esc(c.status||'saved');
+      const approve=c.forMyRequest&&(c.status==='in_review'||c.status==='approved_payout_blocked')
+        ?` <button class="btn small" data-approve-contribution="${esc(c.id)}">Approve &amp; pay contributor</button>`:'';
+      return `<p class="muted">${c.mine?'Your clip':('Clip by @'+esc(c.contributorUsername||'contributor'))} · ${esc(c.language||'')} · ${esc(c.type||'')} · ${c.amount!=null?esc(c.amount)+' Pi · ':''}${label}${approve}</p>`;
+    }).join('');
+  }
+  document.addEventListener('click',async e=>{
+    const b=e.target.closest&&e.target.closest('[data-approve-contribution]'); if(!b) return;
+    b.disabled=true; b.textContent='Approving…';
+    try{
+      if(!await ensurePiAuthWithTimeout()){ refundNotice('Pi sign-in is required — payout not sent.'); return; }
+      const res=await apiFetch('/api/contribution-approve',{method:'POST',body:JSON.stringify({contributionId:b.dataset.approveContribution})});
+      const data=await res.json().catch(()=>({}));
+      refundNotice(data.payoutSent?'Contribution approved — clip payout sent ✓':(data.note||data.error||'Payout pending/blocked — not sent yet. Approving again retries safely; it cannot double-pay.'));
+      await fetchServerData();
+    }catch(err){ refundNotice('Approve check failed — payout pending/blocked, not sent yet. Approving again retries safely; it cannot double-pay.'); }
+    finally{ if(b.isConnected){ b.disabled=false; b.textContent='Approve & pay contributor'; } }
+  });
   const REFUND_LABELS={requested_pending_operator_payout:'Refund approved — automatic payout pending outgoing wallet. Not sent yet.',refund_sent_automatic:'Refund sent automatically ✓',requested_payment_unverified:'Refund requested — operator must verify the original payment first. Not sent yet.',no_refund_demo:'Demo — no real Pi paid, no refund needed.',no_refund_no_payment:'No Pi payment recorded, no refund needed.'};
 
 // Refund requests must never hang the UI (Isaac, 21 Dec 2026: the
@@ -90,11 +165,12 @@ document.addEventListener('click',async e=>{
         saveRefunds();
       }
       myRequests=myRequests.filter(x=>x.id!==r.id); saveRequests(); renderMyRequests();
+      if(accessToken){ apiFetch('/api/dataset-requests',{method:'POST',body:JSON.stringify({id:r.id,status:'deleted'})}).then(()=>fetchServerData()).catch(()=>{}); }
       $('reqMsg').textContent=refund.refundNeeded?`Dataset request deleted. ${REFUND_LABELS[status]||status}`:'Local dataset request deleted from this device.';
     });
   }
   function saveLocalRequest(f,status,funding,requestId){
-    myRequests.unshift({id:requestId||('req-'+Date.now()),title:f.title,language:f.language,type:f.type,clips:Number(f.clips),payPerClip:Number(f.payPerClip),owner:user?.username||null,status,funding:funding||null,created:new Date().toISOString()});
+    myRequests.unshift({id:requestId||('req-'+Date.now()),title:f.title,description:f.description,language:f.language,type:f.type,tier:f.tier,clips:Number(f.clips),payPerClip:Number(f.payPerClip),owner:user?.username||null,status,funding:funding||null,created:new Date().toISOString()});
     saveRequests(); renderMyRequests();
   }
 
@@ -117,14 +193,15 @@ document.addEventListener('click',async e=>{
   fillSelect($('rLang'), L.LANGUAGES); fillSelect($('rType'), L.TASK_TYPES);
 
   function render(){
-    const list = L.filterTasks(tasks,{query:$('q').value,language:$('fLang').value,type:$('fType').value});
+    boardTasks=L.mergeBoardTasks(tasks,serverRequests,myRequests);
+    const list = L.filterTasks(boardTasks,{query:$('q').value,language:$('fLang').value,type:$('fType').value});
     $('tasks').innerHTML = list.length ? list.map(t=>`
       <article class="card">
-        <span class="tag">${t.language}</span><span class="tag">${t.type}</span>${t.demo?'<span class="tag demo">DEMO</span>':''}
-        <h3>${t.title}</h3><p>${t.prompt}</p>
-        <p class="muted">📍 ${t.region} · ~20 seconds</p>
-        <p class="pay">${t.pay} Pi <small>per approved clip</small></p>
-        <button class="btn primary" data-task="${t.id}">🎙️ Record this</button>
+        <span class="tag">${esc(t.language)}</span><span class="tag">${esc(t.type)}</span>${t.demo?'<span class="tag demo">DEMO</span>':''}${t.server?'<span class="tag">FUNDED</span>':''}
+        <h3>${esc(t.title)}</h3><p>${esc(t.prompt)}</p>
+        <p class="muted">📍 ${esc(t.region)} · ~20 seconds</p>
+        <p class="pay">${esc(t.pay)} Pi <small>per approved clip</small></p>
+        <button class="btn primary" data-task="${esc(t.id)}">🎙️ Record this</button>
       </article>`).join('')
       : '<p>No tasks match — try another language.</p>';
     document.querySelectorAll('[data-task]').forEach(b=>b.onclick=()=>openRecord(b.dataset.task));
@@ -133,7 +210,7 @@ document.addEventListener('click',async e=>{
   render();
 
   function openRecord(id){
-    currentTask = tasks.find(t=>t.id===id);
+    currentTask = boardTasks.find(t=>t.id===id) || tasks.find(t=>t.id===id);
     $('record').hidden = false;
     $('recTitle').textContent = `Record: ${currentTask.title} (${currentTask.language})`;
     $('recPrompt').textContent = currentTask.prompt;
@@ -181,14 +258,37 @@ document.addEventListener('click',async e=>{
     $('submitSample').disabled = false;
     $('recMsg').textContent = `Uploaded ${f.name}. Check it is your own voice before submitting.`;
   };
-  $('submitSample').onclick = () => {
+  $('submitSample').onclick = async () => {
     const v = L.validateSample({language:currentTask.language,type:currentTask.type,seconds:audioSeconds,consent:consent()});
     if (!v.ok){ $('recMsg').textContent = '⚠️ ' + v.errors.join(' '); return; }
-    currentTask.status = 'in_review';
-    $('recMsg').textContent = DEMO
-      ? `✅ DEMO: sample submitted for review with consent tier "${L.CONSENT_TIERS[consent().tier]}". In production it uploads with its consent record; on approval ${currentTask.pay} Pi is paid to your wallet.`
-      : '✅ Sample submitted for review. On approval, Pi is paid to your wallet.';
-    $('submitSample').disabled = true; render();
+    $('submitSample').disabled = true;
+    const contributionId='clip-'+Date.now()+'-'+Math.random().toString(36).slice(2,8);
+    // Proof metadata only — audio itself is never uploaded/stored yet.
+    const payload={id:contributionId,requestId:currentTask.server?currentTask.id:null,
+      taskId:currentTask.id,language:currentTask.language,type:currentTask.type,
+      seconds:audioSeconds,payPerClip:currentTask.pay,consent:consent(),
+      proof:{durationSeconds:audioSeconds,mimeType:audioBlob?audioBlob.type:null,
+        sizeBytes:audioBlob?audioBlob.size:null,recordedAt:new Date().toISOString()}};
+    let stored=false;
+    if(inPiBrowser && await ensurePiAuth()){
+      try{
+        const res=await apiFetch('/api/contributions',{method:'POST',body:JSON.stringify(payload)});
+        const data=await res.json().catch(()=>({}));
+        stored=Boolean(data.stored);
+        if(!res.ok) $('recMsg').textContent='⚠️ '+(data.error||'Contribution record was rejected.');
+      }catch(e){ stored=false; }
+    }
+    localContributions.unshift({id:contributionId,requestId:payload.requestId,taskId:payload.taskId,
+      language:payload.language,type:payload.type,seconds:audioSeconds,amount:currentTask.pay,
+      status:'in_review',mine:true,server:stored,payload,createdAt:new Date().toISOString()});
+    saveLocalContributions(); renderContributions();
+    if(stored) fetchServerData();
+    $('recMsg').textContent = !inPiBrowser
+      ? `✅ DEMO: sample saved on this device for review with consent tier "${L.CONSENT_TIERS[consent().tier]}". Audio is not uploaded; in Pi Browser the contribution record (metadata only) is stored on the server and on approval ${currentTask.pay} Pi is paid to your wallet.`
+      : stored
+        ? '✅ Contribution recorded on the server for requester review (proof metadata only; audio is not stored). On approval, Pi is paid to your wallet.'
+        : '✅ Contribution saved on this device for review (server store not configured/unavailable yet; audio is not stored). It will sync after sign-in once the store is live. On approval, Pi is paid to your wallet.';
+    render();
   };
 
   // Pi SDK auth. accessToken/user are memory-only, so a restored or
@@ -225,6 +325,7 @@ async function ensurePiAuthOnce(){
       const me = r.ok ? await r.json() : null;
       user = {username: me?.username || auth.user.username, uid: me?.uid || auth.user.uid};
       authVerified=true; localStorage.setItem('gv_user',JSON.stringify(user)); updateAuthUi();
+      syncLocalRecords().catch(()=>{});
       $('profileText').innerHTML = `Signed in as <strong>@${user.username}</strong>. Approved clips, reputation and Pi earnings will appear here.`;
 
       return true;
@@ -325,12 +426,20 @@ function fundDataset(amount, f, requestId){
       const requestId='req-'+Date.now();
       const funding=await fundDataset(amount, f, requestId);
       saveLocalRequest(f,'funded',funding,requestId);
-      $('reqMsg').textContent = funding.completionPending ? '✅ Pi paid and dataset saved locally. Confirmation still syncing with Pi.' : '✅ Dataset funded with Pi and saved locally. Voice tasks will open to Pioneers.';
+      let stored=false;
+      if(!funding.completionPending){
+        try{
+          const res=await apiFetch('/api/dataset-requests',{method:'POST',body:JSON.stringify({id:requestId,title:f.title,description:f.description,language:f.language,type:f.type,tier:f.tier,clips:Number(f.clips),payPerClip:Number(f.payPerClip),noIdentify:true,noCloning:true,paymentId:funding.paymentId})});
+          const data=await res.json().catch(()=>({})); stored=Boolean(data.stored);
+        }catch(e){ stored=false; }
+      }
+      if(stored) fetchServerData();
+      $('reqMsg').textContent = funding.completionPending ? '✅ Pi paid and dataset saved locally. Confirmation still syncing with Pi; the cross-device record syncs after sign-in once completion confirms.' : stored ? '✅ Dataset funded with Pi and stored on the server — voice tasks are open to Pioneers on any device.' : '✅ Dataset funded with Pi and saved on this device (server store not configured/unavailable yet, so not cross-device yet). It will sync after sign-in once the store is live.';
     }catch(err){ $('reqMsg').textContent = '⚠️ '+(err.message || 'Payment failed — dataset not funded.'); }
     }finally{ if(btn){btn.disabled=false;btn.textContent='Fund dataset with Pi';} }
   };
 
-  renderMyRequests();
+  renderMyRequests(); renderContributions(); fetchServerData().catch(()=>{});
 function updateAuthUi(){
   const ui=L.authUiState({savedUsername:user&&user.username,verifiedUsername:authVerified&&user&&user.username,inPiBrowser,sandbox});
   const ab=document.querySelector('#authBtn'); if(ab)ab.textContent=ui.authLabel;

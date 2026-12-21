@@ -9,6 +9,8 @@
 // double-pay. If the outgoing wallet is not yet approved/funded/configured,
 // nothing is created and the refund stays pending with the exact blocker;
 // the approval button retries the same automatic payout once it is ready.
+// Each attempt is recorded in the durable refund/payout queue
+// (api/_queue.js) when the store is configured; logs-only otherwise.
 function makeRefundHandler(config, depsOverride) {
   const { emitAdminAlert } = require('./_admin');
   return async (req, res) => {
@@ -44,30 +46,43 @@ function makeRefundHandler(config, depsOverride) {
       }, extra || {}), alertDeps).catch(() => {});
       await alert('refund_requested', { code: 'verified_original_payment' });
       const idempotencyKey = ('refund-' + String(paymentId)).replace(/[^A-Za-z0-9:_-]/g, '-').slice(0, 64);
-      try {
-        const execute = (depsOverride && depsOverride.executePayout) ||
-          require('./_a2u').executePayoutSerialized;
-        const deps = (depsOverride && depsOverride.payoutDeps) || {
-          pi, stellar: require('@stellar/stellar-sdk'), env: process.env,
-        };
-        const result = await execute({
-          config: { itemField: config.itemField, kind: config.payoutKind, memoLabel: config.memoLabel },
-          deps,
-          input: { itemId: String(itemId || paymentId), amount: refundAmount, uid: String(me.uid), idempotencyKey, kind: `${config.payoutKind}_refund` },
-        });
+      const execute = (depsOverride && depsOverride.executePayout) ||
+        require('./_a2u').executePayoutSerialized;
+      let stellar = null;
+      try { stellar = require('@stellar/stellar-sdk'); } catch (e) { /* blocked payout below */ }
+      const deps = (depsOverride && depsOverride.payoutDeps) || { pi, stellar, env: process.env };
+      const env = (depsOverride && depsOverride.env) || deps.env || process.env;
+      const store = require('./_store').storeFromDeps(depsOverride, env);
+      const queue = require('./_queue');
+      const outcome = await queue.attemptQueued(store, {
+        type: 'refund', kind: `${config.payoutKind}_refund`,
+        itemId: String(itemId || paymentId), paymentId: String(paymentId),
+        amount: refundAmount, uid: String(me.uid), idempotencyKey,
+        network: payment.network || null, sentCode: 'refund_sent_automatic',
+      }, () => execute({
+        config: { itemField: config.itemField, kind: config.payoutKind, memoLabel: config.memoLabel },
+        deps,
+        input: { itemId: String(itemId || paymentId), amount: refundAmount, uid: String(me.uid), idempotencyKey, kind: `${config.payoutKind}_refund` },
+      }), depsOverride && depsOverride.now);
+      if (outcome.ok) {
+        const result = outcome.result;
         await alert('refund_sent', { refundPaymentId: result.paymentId,
           network: result.network || payment.network || null, code: 'refund_sent_automatic' });
-        return json(res, 200, { ok: true, verifiedPayment: true, stored: false, refundSent: true,
+        return json(res, 200, { ok: true, verifiedPayment: true, stored: outcome.stored,
+          storeConfigured: outcome.configured, refundSent: true, alreadySent: outcome.alreadySent,
           refundStatus: 'refund_sent_automatic', paymentId, refundPaymentId: result.paymentId,
           txid: result.txid, amount: refundAmount, network: result.network || payment.network || null,
+          queue: queue.publicQueueRecord(outcome.record),
           note: 'Refund approved and sent automatically as an App-to-User payout.' });
-      } catch (e) {
-        await alert('refund_pending', { code: e.code || 'automatic_refund_blocked' });
-        return json(res, 202, { ok: true, verifiedPayment: true, stored: false, refundSent: false,
-          refundStatus: 'requested_pending_operator_payout', paymentId, amount: refundAmount,
-          network: payment.network || null, code: e.code || 'automatic_refund_blocked',
-          note: `Automatic refund approved but not sent yet: ${e.message} Tap "Approve automatic refund" to retry once the outgoing wallet is ready; retrying can never double-pay.` });
       }
+      const e = outcome.error;
+      await alert('refund_pending', { code: e.code || 'automatic_refund_blocked' });
+      return json(res, 202, { ok: true, verifiedPayment: true, stored: outcome.stored,
+        storeConfigured: outcome.configured, refundSent: false,
+        refundStatus: 'requested_pending_operator_payout', paymentId, amount: refundAmount,
+        network: payment.network || null, code: e.code || 'automatic_refund_blocked',
+        queue: queue.publicQueueRecord(outcome.record),
+        note: `Automatic refund approved but not sent yet: ${e.message} Tap "Approve automatic refund" to retry once the outgoing wallet is ready; retrying can never double-pay.` });
     } catch (e) { return json(res, e.status || 500, { error: e.message }); }
   };
 }

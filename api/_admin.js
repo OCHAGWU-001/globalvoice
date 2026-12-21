@@ -120,7 +120,9 @@ function paymentSummary(p) {
 // Bearer). Live snapshot, no database: network, outgoing wallet configured
 // + masked address + balance when Horizon answers in time, incomplete
 // server (A2U) payments aggregate, and which alert/config pieces are set.
-// Never returns seeds, API keys, uids or full wallet addresses.
+// Never returns seeds, API keys, uids or full wallet addresses. Also
+// reports whether the optional Upstash record store is configured and
+// the refund/payout queue counts (counts only, never queue records).
 function makeAdminStatusHandler(config, depsOverride) {
   return async (req, res) => {
     const { pi, json } = (depsOverride && depsOverride.piJson) || require('./_pi');
@@ -137,7 +139,11 @@ function makeAdminStatusHandler(config, depsOverride) {
         adminSecretConfigured: Boolean(env.ADMIN_SECRET),
         piApiKeyConfigured: Boolean(env.PI_API_KEY),
         alertWebhookConfigured: Boolean(String(env.ADMIN_ALERT_WEBHOOK_URL || '').trim()),
+        upstashStoreConfigured: Boolean(String(env.UPSTASH_REDIS_REST_URL || '').trim() &&
+          String(env.UPSTASH_REDIS_REST_TOKEN || '').trim()),
       },
+      store: { configured: false, provider: null, code: 'store_not_configured' },
+      queue: { configured: false, counts: null, pendingAmountPi: null, code: 'store_not_configured' },
       outgoing: {
         configured: Boolean(String(env.PI_WALLET_SEED || '').trim()),
         seedValid: false,
@@ -180,6 +186,17 @@ function makeAdminStatusHandler(config, depsOverride) {
       out.incompleteServerPayments.payments = list.slice(0, 50).map(paymentSummary);
     } catch (e) {
       out.incompleteServerPayments.code = (e && e.code) || 'incomplete_payments_unavailable';
+    }
+    try {
+      const store = require('./_store').storeFromDeps(depsOverride, env);
+      out.store = { configured: store.configured,
+        provider: store.configured ? 'upstash-redis-rest' : null,
+        code: store.configured ? null : 'store_not_configured' };
+      out.queue = await require('./_queue').queueCounts(store);
+    } catch (e) {
+      out.store.code = (e && e.code) || 'store_unavailable';
+      out.queue = { configured: out.store.configured, counts: null,
+        pendingAmountPi: null, code: out.store.code };
     }
     return json(res, 200, out);
   };
