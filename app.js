@@ -84,10 +84,10 @@
     const all=L.mergeById(localContributions,serverContributions);
     if(!all.length){ box.innerHTML=''; return; }
     box.innerHTML='<h3>Contributions</h3>'+all.map(c=>{
-      const label=c.status==='paid'?'Paid ✓':c.status==='approved_payout_blocked'?'Approved — payout pending/blocked, not sent yet':c.status==='in_review'?'In review':esc(c.status||'saved');
+      const label=c.status==='paid'&&c.payoutStatus==='manual_sent'?'Paid manually ✓':c.status==='paid'?'Paid ✓':c.status==='approved_payout_blocked'?'Approved — payout pending/blocked, not sent yet':c.status==='in_review'?'In review':esc(c.status||'saved');
       const approve=c.forMyRequest&&(c.status==='in_review'||c.status==='approved_payout_blocked')
         ?` <button class="btn small" data-approve-contribution="${esc(c.id)}">Approve &amp; pay contributor</button>`:'';
-      return `<p class="muted">${c.mine?'Your clip':('Clip by @'+esc(c.contributorUsername||'contributor'))} · ${esc(c.language||'')} · ${esc(c.type||'')} · ${c.amount!=null?esc(c.amount)+' Pi · ':''}${label}${approve}</p>`;
+      return `<p class="muted">${c.mine?'Your clip':('Clip by @'+esc(c.contributorUsername||'contributor'))} · ${esc(c.language||'')} · ${esc(c.type||'')} · ${c.amount!=null?esc(c.amount)+' Pi · ':''}${label}${c.mine&&c.txid?' · tx '+esc(String(c.txid).slice(0,12))+'…':''}${approve}</p>`;
     }).join('');
   }
   document.addEventListener('click',async e=>{
@@ -97,12 +97,22 @@
       if(!await ensurePiAuthWithTimeout()){ refundNotice('Pi sign-in is required — payout not sent.'); return; }
       const res=await apiFetch('/api/contribution-approve',{method:'POST',body:JSON.stringify({contributionId:b.dataset.approveContribution})});
       const data=await res.json().catch(()=>({}));
-      refundNotice(data.payoutSent?'Contribution approved — clip payout sent ✓':(data.note||data.error||'Payout pending/blocked — not sent yet. Approving again retries safely; it cannot double-pay.'));
+      refundNotice(data.manualSent||data.paidManual?'Contribution already paid manually ✓ — automatic payout locked out, not sent again.':data.payoutSent?'Contribution approved — clip payout sent ✓':(data.note||data.error||'Payout pending/blocked — not sent yet. Approving again retries safely; it cannot double-pay.'));
       await fetchServerData();
     }catch(err){ refundNotice('Approve check failed — payout pending/blocked, not sent yet. Approving again retries safely; it cannot double-pay.'); }
     finally{ if(b.isConnected){ b.disabled=false; b.textContent='Approve & pay contributor'; } }
   });
-  const REFUND_LABELS={requested_pending_operator_payout:'Refund approved — automatic payout pending outgoing wallet. Not sent yet.',refund_sent_automatic:'Refund sent automatically ✓',requested_payment_unverified:'Refund requested — operator must verify the original payment first. Not sent yet.',no_refund_demo:'Demo — no real Pi paid, no refund needed.',no_refund_no_payment:'No Pi payment recorded, no refund needed.'};
+  const REFUND_LABELS={requested_pending_operator_payout:'Refund approved — automatic payout pending outgoing wallet. Not sent yet.',refund_sent_automatic:'Refund sent automatically ✓',refund_sent_manual:'Refund paid manually ✓',requested_payment_unverified:'Refund requested — operator must verify the original payment first. Not sent yet.',no_refund_demo:'Demo — no real Pi paid, no refund needed.',no_refund_no_payment:'No Pi payment recorded, no refund needed.'};
+  // Voluntary PUBLIC Pi payout address (manual payment fallback):
+  // validated client-side (checksum) and again server-side; never
+  // stored in localStorage, never logged. Empty = not volunteered.
+  function voluntaryPayoutAddress(inputId){
+    const el=$(inputId); const value=el?String(el.value||'').trim():'';
+    if(!value) return {ok:true,address:null};
+    if(!L.isValidPublicPiAddress(value)) return {ok:false,address:null,
+      error:'That is not a valid public Pi address (G + 55 characters). Enter only your PUBLIC address starting with G — never a secret seed (S…), passphrase or password — or leave it empty.'};
+    return {ok:true,address:value};
+  }
 
 // Refund requests must never hang the UI (Isaac, 21 Dec 2026: the
 // "Approving…" button stuck forever). Every refund fetch and the Pi
@@ -124,23 +134,47 @@ function refundNotice(msg){
 async function ensurePiAuthWithTimeout(){
   return Promise.race([ensurePiAuth(),new Promise((_,rej)=>setTimeout(()=>rej(Object.assign(new Error('Pi sign-in timed out'),{name:'TimeoutError'})),REFUND_TIMEOUT_MS))]);
 }
+// Save/clear the voluntary public payout address against the signed-in
+// Pi account (private/admin-only server-side). Field is cleared after
+// saving so the address does not linger on screen/device storage.
+document.addEventListener('click',async e=>{
+  const b=e.target.closest&&e.target.closest('#savePayoutAddress'); if(!b) return;
+  const msg=$('payoutAddressMsg');
+  const parsed=voluntaryPayoutAddress('profilePayoutAddress');
+  if(!parsed.ok){ if(msg)msg.textContent='⚠️ '+parsed.error; return; }
+  b.disabled=true;
+  try{
+    if(!await ensurePiAuthWithTimeout()){ if(msg)msg.textContent='Pi sign-in is required — address not saved.'; return; }
+    const res=await apiFetch('/api/payout-address',{method:'POST',body:JSON.stringify({payoutAddress:parsed.address||''})});
+    const data=await res.json().catch(()=>({}));
+    if(res.ok&&data.stored){
+      $('profilePayoutAddress').value='';
+      if(msg)msg.textContent=parsed.address
+        ?`✅ Public payout address saved privately (${data.payoutAddressMasked||'masked'}) for manual payment of pending payouts/refunds. Only the operator admin queue can see it.`
+        :'✅ Saved public payout address cleared.';
+    } else if(msg) msg.textContent='⚠️ '+(data.note||data.error||'Address was not saved — please retry after Pi sign-in.');
+  }catch(err){ if(msg)msg.textContent='⚠️ Address save failed — not saved. Please retry.'; }
+  finally{ b.disabled=false; }
+});
 
 // Refund approval button: retries the automatic refund payout for a pending
 // refund (same idempotency key server-side, so it can never double-pay).
 document.addEventListener('click',async e=>{
   const b=e.target.closest&&e.target.closest('[data-approve-refund]'); if(!b) return;
   const r=refundRequests.find(x=>x.id===b.dataset.approveRefund); if(!r||!r.paymentId) return;
+  const parsedAddress=voluntaryPayoutAddress('profilePayoutAddress');
+  if(!parsedAddress.ok){ refundNotice(parsedAddress.error); return; }
   b.disabled=true; b.textContent='Approving…';
   try{
     if(!await ensurePiAuthWithTimeout()){ refundNotice('Pi sign-in is required — refund still pending, not sent yet.'); return; }
-    const res=await refundFetch({itemId:r.itemId,paymentId:r.paymentId,amount:r.amount});
+    const res=await refundFetch({itemId:r.itemId,paymentId:r.paymentId,amount:r.amount,payoutAddress:parsedAddress.address||undefined});
     const data=await res.json().catch(()=>({}));
     if(data.refundStatus) r.status=data.refundStatus;
     if(data.txid) r.txid=data.txid;
     saveRefunds(); renderMyRequests();
-    refundNotice(data.refundSent?'Refund sent automatically ✓':(REFUND_LABELS[r.status]||data.note||'Refund still pending — not sent yet. Tap Approve automatic refund to retry safely; it cannot double-pay.'));
+    refundNotice(data.manualSent||r.status==='refund_sent_manual'?'Refund paid manually ✓ — automatic payout locked out, not sent again.':data.refundSent?'Refund sent automatically ✓':(REFUND_LABELS[r.status]||data.note||'Refund still pending — not sent yet. Tap Approve automatic refund to retry safely; it cannot double-pay.'));
   }catch(err){
-    if(r.status!=='refund_sent_automatic') r.status='requested_pending_operator_payout';
+    if(r.status!=='refund_sent_automatic'&&r.status!=='refund_sent_manual') r.status='requested_pending_operator_payout';
     saveRefunds();
     refundNotice(err&&(err.name==='AbortError'||err.name==='TimeoutError')
       ?'Refund check timed out — still pending, not sent yet. Tap Approve automatic refund to retry safely; it cannot double-pay.'
@@ -154,7 +188,7 @@ document.addEventListener('click',async e=>{
     let box=$('myRequests');
     if(!box){ box=document.createElement('div'); box.id='myRequests'; $('reqForm').after(box); }
     const mine=myRequests.filter(r=>L.canDeleteLocalRequest(r,user?.username));
-    const refundsHtml=refundRequests.length ? '<h3>My refund requests</h3>' + refundRequests.map(r=>`<p class="muted">“${esc(r.title)}” · ${r.amount} Pi · ${esc(REFUND_LABELS[r.status]||r.status)}${r.status==='requested_pending_operator_payout'&&r.paymentId?` <button class="btn small" data-approve-refund="${esc(r.id)}">Approve automatic refund</button>`:''}</p>`).join('') : '';
+    const refundsHtml=refundRequests.length ? '<h3>My refund requests</h3>' + refundRequests.map(r=>`<p class="muted">“${esc(r.title)}” · ${r.amount} Pi · ${esc(REFUND_LABELS[r.status]||r.status)}${r.txid&&(r.status==='refund_sent_manual'||r.status==='refund_sent_automatic')?' · tx '+esc(String(r.txid).slice(0,12))+'…':''}${r.status==='requested_pending_operator_payout'&&r.paymentId?` <button class="btn small" data-approve-refund="${esc(r.id)}">Approve automatic refund</button>`:''}</p>`).join('') : '';
     box.innerHTML = (mine.length ? '<h3>My local dataset requests</h3>' + mine.map(r=>`<article class="card"><h3>${esc(r.title)}</h3><p class="muted">${esc(r.language)} · ${esc(r.type)} · ${Number(r.clips)||0} clips · ${esc(r.status||'saved')}</p><button class="btn small ghost" data-delete-request="${esc(r.id)}">Delete local request</button></article>`).join('') : '') + refundsHtml;
     box.querySelectorAll('[data-delete-request]').forEach(b=>b.onclick=async ()=>{
       const r=myRequests.find(x=>x.id===b.dataset.deleteRequest);
@@ -164,11 +198,13 @@ document.addEventListener('click',async e=>{
         ? `Delete “${r.title}” and request a refund of ${refund.amount} Pi? The refund is approved and sent automatically from the app outgoing wallet after checking your original payment; if that wallet is not ready yet, it stays pending and the Approve automatic refund button retries it. Pi network fees already paid cannot be returned.`
         : `Delete “${r.title}” from this device? ${refund.label}`;
       if(!confirm(ask)) return;
+      const parsedAddress=voluntaryPayoutAddress('profilePayoutAddress');
+      if(refund.refundNeeded&&!parsedAddress.ok){ $('reqMsg').textContent=parsedAddress.error+' Request not deleted.'; return; }
       let status=refund.status;
       if(refund.refundNeeded && refund.paymentId && inPiBrowser){
         let refundAuth=false; try{ refundAuth=await ensurePiAuthWithTimeout(); }catch(e){ refundAuth=false; } if(!refundAuth){ $('reqMsg').textContent='Pi sign-in is required to request this refund. Request not deleted.'; return; }
         try{
-          const res=await refundFetch({itemId:r.id,paymentId:refund.paymentId,amount:refund.amount});
+          const res=await refundFetch({itemId:r.id,paymentId:refund.paymentId,amount:refund.amount,payoutAddress:parsedAddress.address||undefined});
           if(res.ok){ const data=await res.json(); status=data.refundStatus||status; if(data.txid)refund.txid=data.txid; }
           else if([400,401,403].includes(res.status)){ const data=await res.json().catch(()=>({})); $('reqMsg').textContent='Refund request rejected: '+(data.error||res.status)+'. Request not deleted.'; return; }
           else status='requested_payment_unverified';
@@ -275,12 +311,15 @@ document.addEventListener('click',async e=>{
   $('submitSample').onclick = async () => {
     const v = L.validateSample({language:currentTask.language,type:currentTask.type,seconds:audioSeconds,consent:consent()});
     if (!v.ok){ $('recMsg').textContent = '⚠️ ' + v.errors.join(' '); return; }
+    const parsedAddress=voluntaryPayoutAddress('payoutAddress');
+    if(!parsedAddress.ok){ $('recMsg').textContent='⚠️ '+parsedAddress.error; return; }
     $('submitSample').disabled = true;
     const contributionId='clip-'+Date.now()+'-'+Math.random().toString(36).slice(2,8);
     // Proof metadata only — audio itself is never uploaded/stored yet.
     const payload={id:contributionId,requestId:currentTask.server?currentTask.id:null,
       taskId:currentTask.id,language:currentTask.language,type:currentTask.type,
       seconds:audioSeconds,payPerClip:currentTask.pay,consent:consent(),
+      payoutAddress:parsedAddress.address||undefined,
       proof:{durationSeconds:audioSeconds,mimeType:audioBlob?audioBlob.type:null,
         sizeBytes:audioBlob?audioBlob.size:null,recordedAt:new Date().toISOString()}};
     let stored=false;
@@ -292,9 +331,12 @@ document.addEventListener('click',async e=>{
         if(!res.ok) $('recMsg').textContent='⚠️ '+(data.error||'Contribution record was rejected.');
       }catch(e){ stored=false; }
     }
+    // Address goes to the server only — never into localStorage.
+    const localPayload=Object.assign({},payload); delete localPayload.payoutAddress;
+    if(parsedAddress.address) $('payoutAddress').value='';
     localContributions.unshift({id:contributionId,requestId:payload.requestId,taskId:payload.taskId,
       language:payload.language,type:payload.type,seconds:audioSeconds,amount:currentTask.pay,
-      status:'in_review',mine:true,server:stored,payload,createdAt:new Date().toISOString()});
+      status:'in_review',mine:true,server:stored,payload:localPayload,createdAt:new Date().toISOString()});
     saveLocalContributions(); renderContributions();
     if(stored) fetchServerData();
     $('recMsg').textContent = !inPiBrowser
@@ -426,6 +468,11 @@ function fundDataset(amount, f, requestId){
     f.noIdentify = !!f.noIdentify; f.noCloning = !!f.noCloning;
     const v = L.validateRequest(f);
     if (!v.ok){ $('reqMsg').textContent = '⚠️ ' + v.errors.join(' '); return; }
+    const refundAddressValue=String(f.refundPayoutAddress||'').trim();
+    if(refundAddressValue&&!L.isValidPublicPiAddress(refundAddressValue)){
+      $('reqMsg').textContent='⚠️ That is not a valid public Pi address (G + 55 characters). Enter only your PUBLIC address starting with G — never a secret seed (S…), passphrase or password — or leave it empty. Nothing was charged.';
+      return;
+    }
     const amount = L.datasetCost(f.clips, f.payPerClip);
     if (!inPiBrowser){
       saveLocalRequest(f,'demo saved',{ok:true,demo:true,amount});
@@ -443,7 +490,7 @@ function fundDataset(amount, f, requestId){
       let stored=false;
       if(!funding.completionPending){
         try{
-          const res=await apiFetch('/api/dataset-requests',{method:'POST',body:JSON.stringify({id:requestId,title:f.title,description:f.description,language:f.language,type:f.type,tier:f.tier,clips:Number(f.clips),payPerClip:Number(f.payPerClip),noIdentify:true,noCloning:true,paymentId:funding.paymentId})});
+          const res=await apiFetch('/api/dataset-requests',{method:'POST',body:JSON.stringify({id:requestId,title:f.title,description:f.description,language:f.language,type:f.type,tier:f.tier,clips:Number(f.clips),payPerClip:Number(f.payPerClip),noIdentify:true,noCloning:true,paymentId:funding.paymentId,refundPayoutAddress:refundAddressValue||undefined})});
           const data=await res.json().catch(()=>({})); stored=Boolean(data.stored);
         }catch(e){ stored=false; }
       }

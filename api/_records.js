@@ -22,6 +22,8 @@ const L = require('../logic');
 const { storeFromDeps } = require('./_store');
 const queue = require('./_queue');
 const { createLimiter, guard, safeError } = require('./_guard');
+const { parseOptionalPayoutAddress, maskPayoutAddress,
+  getSavedPayoutAddress, savePayoutAddress } = require('./_address');
 
 // Traffic shape (shared free Upstash command budget): the public board
 // is 2 Redis commands uncached and 0 for unauthenticated repeats
@@ -74,7 +76,7 @@ function fail(res, json, e) {
   return json(res, safe.status, { error: safe.error, code: safe.code });
 }
 
-// ---- public views (uids stripped, always) ----
+// ---- public views (uids + payout addresses stripped, always) ----
 function publicRequest(r, meUid) {
   if (!r) return null;
   const mine = Boolean(meUid && r.ownerUid && String(r.ownerUid) === String(meUid));
@@ -87,12 +89,18 @@ function publicRequest(r, meUid) {
     txid: mine ? (r.txid || null) : null,
     network: r.network || null,
     ownerUsername: mine ? (r.ownerUsername || null) : null,
+    // Voluntary refund address itself is private/admin-only; even the
+    // owner only ever sees that one is on file, masked.
+    hasRefundPayoutAddress: mine ? Boolean(r.refundPayoutAddress) : false,
+    refundPayoutAddressMasked: mine ? maskPayoutAddress(r.refundPayoutAddress) : null,
     mine, server: true,
     createdAt: r.createdAt || null, updatedAt: r.updatedAt || null,
   };
 }
 function publicContribution(c, meUid) {
   if (!c) return null;
+  const mine = Boolean(meUid && c.contributorUid && String(c.contributorUid) === String(meUid));
+  const manual = c.payoutStatus === 'manual_sent';
   return {
     id: c.id, requestId: c.requestId || null, taskId: c.taskId || null,
     language: c.language, type: c.type, seconds: c.seconds,
@@ -100,13 +108,19 @@ function publicContribution(c, meUid) {
     proof: c.proof || null,
     status: c.status, amount: c.amount,
     contributorUsername: c.contributorUsername || null,
-    mine: Boolean(meUid && c.contributorUid && String(c.contributorUid) === String(meUid)),
+    mine,
     forMyRequest: Boolean(meUid && c.requesterUid && String(c.requesterUid) === String(meUid)),
     payoutStatus: c.payoutStatus || null, payoutCode: c.payoutCode || null,
-    payoutPaymentId: c.payoutPaymentId || null, txid: c.txid || null,
+    paidManual: manual,
+    hasPayoutAddress: mine ? Boolean(c.payoutAddress) : false,
+    payoutAddressMasked: mine ? maskPayoutAddress(c.payoutAddress) : null,
+    payoutPaymentId: c.payoutPaymentId || null,
+    // Manual txid is the recipient's own detail; the requester sees
+    // paid-manual status without it.
+    txid: manual && !mine ? null : (c.txid || null),
     server: true,
     createdAt: c.createdAt || null, updatedAt: c.updatedAt || null,
-    approvedAt: c.approvedAt || null,
+    approvedAt: c.approvedAt || null, manualSentAt: c.manualSentAt || null,
   };
 }
 
@@ -195,6 +209,12 @@ function makeDatasetRequestsHandler(depsOverride) {
         return json(res, put.stored ? 200 : 202, { ok: true, configured: put.configured,
           stored: put.stored, code: put.code || null, request: publicRequest(existing, me.uid) });
       }
+      // Voluntary public address for a possible manual refund payment:
+      // private/admin-only, tied to the verified owner uid. Omitted =
+      // keep existing; explicit empty = clear; invalid/seed = reject.
+      const refundAddress = parseOptionalPayoutAddress(
+        body.refundPayoutAddress !== undefined ? body.refundPayoutAddress : body.payoutAddress);
+      if (refundAddress.error) return json(res, 400, { error: refundAddress.error });
       const fields = {
         title: cleanStr(body.title, 160), description: cleanStr(body.description, 2000),
         language: cleanStr(body.language, 64), type: cleanStr(body.type, 64),
@@ -225,6 +245,9 @@ function makeDatasetRequestsHandler(depsOverride) {
         id, ...fields, amount,
         status: funded ? 'funded' : 'unfunded',
         ownerUid: String(me.uid), // server-only
+        refundPayoutAddress: refundAddress.present
+          ? refundAddress.address
+          : ((existing && existing.refundPayoutAddress) || null), // private, admin manual-pay only
         ownerUsername: cleanStr(me.username, 64),
         paymentId: paymentId || (existing && existing.paymentId) || null,
         txid: (payment && payment.transaction.txid) || (existing && existing.txid) || null,
@@ -338,6 +361,10 @@ function makeContributionsHandler(depsOverride) {
       const type = cleanStr(body.type, 64);
       const v = L.validateSample({ language, type, seconds, consent });
       if (!v.ok) return json(res, 400, { error: v.errors.join(' ') });
+      // Voluntary public address for manual clip payment: private/
+      // admin-only, tied to the verified contributor uid.
+      const payoutAddress = parseOptionalPayoutAddress(body.payoutAddress);
+      if (payoutAddress.error) return json(res, 400, { error: payoutAddress.error });
 
       let request = null;
       if (requestId && d.store.configured) {
@@ -349,6 +376,32 @@ function makeContributionsHandler(depsOverride) {
       if (existing) {
         if (String(existing.contributorUid) !== String(me.uid)) {
           return json(res, 403, { error: 'Contribution belongs to a different contributor' });
+        }
+        // Contributor may add/update/clear their voluntary address on
+        // re-submit while unpaid; a paid record's address is frozen.
+        // Under the payout lock + re-read so a concurrent approve /
+        // manual-mark sync can never be overwritten back to unpaid.
+        if (payoutAddress.present && existing.status !== 'paid' &&
+            (existing.payoutAddress || null) !== payoutAddress.address &&
+            d.store.acquireLock) {
+          const lock = await d.store.acquireLock('payout',
+            { ttlMs: 30000, waitMs: 3000 }).catch(() => ({ acquired: false }));
+          if (lock.acquired) {
+            try {
+              const fresh = (await d.store.get(CONTRIBUTIONS, id)).record;
+              if (fresh && String(fresh.contributorUid) === String(me.uid) &&
+                  fresh.status !== 'paid') {
+                fresh.payoutAddress = payoutAddress.address;
+                fresh.updatedAt = new Date(d.now()).toISOString();
+                const put = await d.store.put(CONTRIBUTIONS, fresh, [
+                  { name: 'contributor', value: fresh.contributorUid },
+                  { name: 'request', value: fresh.requestId },
+                  { name: 'status', value: fresh.status },
+                ]).catch(() => ({ stored: false }));
+                if (put.stored) existing.payoutAddress = payoutAddress.address;
+              }
+            } finally { await lock.release().catch(() => {}); }
+          }
         }
         // Self-heal indexes if the original create was interrupted.
         if (d.store.indexRecord) {
@@ -364,6 +417,11 @@ function makeContributionsHandler(depsOverride) {
       const demo = !request || DEMO_TASK_IDS.includes(taskId || requestId);
       const pay = request ? Number(request.payPerClip)
         : Number(body.payPerClip ?? body.pay);
+      // Snapshot the address given now, else the contributor's saved
+      // voluntary address (one extra read, only when none was given).
+      const addressSnapshot = payoutAddress.address ||
+        (payoutAddress.present ? null
+          : await getSavedPayoutAddress(d.store, me.uid).catch(() => null));
       const ts = new Date(d.now()).toISOString();
       const record = {
         id,
@@ -377,6 +435,7 @@ function makeContributionsHandler(depsOverride) {
         demo,
         amount: Number.isFinite(pay) && pay > 0 && pay <= 100 ? L.contributorPayout(pay) : null,
         contributorUid: String(me.uid), // server-only: the payout target
+        payoutAddress: addressSnapshot || null, // private, admin manual-pay only
         contributorUsername: cleanStr(me.username, 64),
         requesterUid: request ? String(request.ownerUid) : null, // server-only
         payoutStatus: null, payoutCode: null, payoutPaymentId: null, txid: null,
@@ -452,7 +511,9 @@ function makeContributionApproveHandler(config, depsOverride) {
           error: 'Dataset request is not funded, so no clip payout can be sent.' });
       }
       if (contribution.status === 'paid') {
+        const manual = contribution.payoutStatus === 'manual_sent';
         return json(res, 200, { ok: true, alreadyPaid: true, payoutSent: true,
+          manualSent: manual, paidManual: manual,
           status: 'paid', contribution: publicContribution(contribution, me.uid) });
       }
       // Funded-clips cap: approvals (paid + approved-blocked, excluding
@@ -475,6 +536,10 @@ function makeContributionApproveHandler(config, depsOverride) {
       const amount = L.contributorPayout(request.payPerClip);
       const idempotencyKey = ('clip-pay-' + contributionId)
         .replace(/[^A-Za-z0-9:_-]/g, '-').slice(0, 64);
+      // Private manual-pay address: the contribution snapshot, else the
+      // contributor's saved voluntary address. Never client-supplied here.
+      const queueAddress = parseOptionalPayoutAddress(contribution.payoutAddress).address ||
+        await getSavedPayoutAddress(d.store, contribution.contributorUid).catch(() => null);
       const execute = d.executePayout || require('./_a2u').executePayoutSerialized;
       let stellar = null;
       try { stellar = require('@stellar/stellar-sdk'); } catch (e) { /* blocked payout below */ }
@@ -483,6 +548,7 @@ function makeContributionApproveHandler(config, depsOverride) {
         type: 'contribution_payout', kind: 'voice_clip_pay',
         itemId: contributionId, paymentId: request.paymentId || null,
         amount, uid: String(contribution.contributorUid), // captured, never client-supplied
+        payoutAddress: queueAddress || null, // private, admin manual-pay only
         idempotencyKey, network: request.network || null, sentCode: 'payout_sent',
       }, () => execute({
         config: { itemField: cfg.itemField || 'sampleId', kind: 'voice_clip_pay',
@@ -491,12 +557,38 @@ function makeContributionApproveHandler(config, depsOverride) {
         input: { itemId: contributionId, amount,
           uid: String(contribution.contributorUid), idempotencyKey, kind: 'voice_clip_pay' },
       }), d.now);
+      // A manual mark may have landed just after a blocked automatic
+      // attempt: re-check the queue before writing contribution status
+      // so it can never flip a paid-manual clip back to blocked.
+      if (!outcome.ok && d.store.configured) {
+        const freshQueue = (await d.store.get(queue.COLLECTION,
+          queue.queueId(idempotencyKey)).catch(() => ({}))).record;
+        if (freshQueue && freshQueue.status === 'manual_sent') {
+          outcome.ok = true;
+          outcome.manualSent = true;
+          outcome.alreadySent = true;
+          outcome.record = freshQueue;
+          outcome.result = { paymentId: freshQueue.payoutPaymentId,
+            txid: freshQueue.txid, network: freshQueue.network };
+        }
+      }
       const { emitAdminAlert } = require('./_admin');
       const previousContributionStatus = contribution.status;
       contribution.approvedAt = contribution.approvedAt || new Date(d.now()).toISOString();
       contribution.updatedAt = new Date(d.now()).toISOString();
       contribution.amount = amount;
-      if (outcome.ok) {
+      const manualSent = Boolean(outcome.manualSent ||
+        (outcome.record && outcome.record.status === 'manual_sent'));
+      if (outcome.ok && manualSent) {
+        // Already paid manually from the receiving wallet; the queue
+        // locked this terminal, so execute() never ran. No second
+        // payout_sent alert — manual_payout_sent was emitted at marking.
+        contribution.status = 'paid';
+        contribution.payoutStatus = 'manual_sent';
+        contribution.payoutCode = 'manual_payout_sent';
+        contribution.txid = outcome.result.txid || contribution.txid || null;
+        contribution.manualSentAt = (outcome.record && outcome.record.manualSentAt) || null;
+      } else if (outcome.ok) {
         contribution.status = 'paid';
         contribution.payoutStatus = 'sent';
         contribution.payoutCode = 'payout_sent';
@@ -522,9 +614,12 @@ function makeContributionApproveHandler(config, depsOverride) {
       ], { previousIndexes: [{ name: 'status', value: previousContributionStatus }] });
       if (outcome.ok) {
         return json(res, 200, { ok: true, payoutSent: true, alreadySent: outcome.alreadySent,
+          manualSent, paidManual: manualSent,
           status: 'paid', stored: put.stored, queue: queue.publicQueueRecord(outcome.record),
           contribution: publicContribution(contribution, me.uid),
-          note: 'Contribution approved and clip payout sent automatically.' });
+          note: manualSent
+            ? 'Contribution already paid manually — automatic payout is locked out and was not executed again.'
+            : 'Contribution approved and clip payout sent automatically.' });
       }
       return json(res, 202, { ok: true, payoutSent: false, status: 'approved_payout_blocked',
         code: contribution.payoutCode, stored: put.stored,
@@ -552,8 +647,10 @@ function makeOwnRefundsHandler(depsOverride) {
       const refunds = listed.records
         .filter(r => r.type === 'refund')
         .map(r => ({
-          ...queue.publicQueueRecord(r),
-          refundStatus: r.status === 'sent' ? 'refund_sent_automatic'
+          // Recipient's own view: manual txid included, address never.
+          ...queue.publicQueueRecord(r, { recipient: true }),
+          refundStatus: r.status === 'manual_sent' ? 'refund_sent_manual'
+            : r.status === 'sent' ? 'refund_sent_automatic'
             : 'requested_pending_operator_payout',
         }));
       return json(res, 200, { ok: true, configured: listed.configured,
@@ -562,9 +659,86 @@ function makeOwnRefundsHandler(depsOverride) {
   };
 }
 
+// ---- voluntary public payout address: GET own (masked) / POST save ----
+// For recipients with an already-queued payout/refund: saving also
+// stamps the address onto their own pending/blocked queue records so
+// the admin manual-pay queue can use it immediately. Terminal records
+// are never touched. Response never echoes the full address.
+function makePayoutAddressHandler(depsOverride) {
+  const getIpLimiter = createLimiter({ limit: 60, windowMs: 60000 });
+  const postIpLimiter = createLimiter({ limit: 30, windowMs: 60000 });
+  const postUidLimiter = createLimiter({ limit: 30, windowMs: 3600000 });
+  return async (req, res) => {
+    const d = depsOf(depsOverride);
+    const { pi, json } = d.piJson;
+    try {
+      if (req.method === 'GET') {
+        if (!guard(req, res, json, { limiter: getIpLimiter, maxBody: false, now: d.now() })) return;
+        const me = await requireMe(req, pi);
+        const address = await getSavedPayoutAddress(d.store, me.uid).catch(() => null);
+        return json(res, 200, { ok: true, configured: d.store.configured,
+          hasPayoutAddress: Boolean(address),
+          payoutAddressMasked: maskPayoutAddress(address) });
+      }
+      if (req.method !== 'POST') return json(res, 405, { error: 'GET or POST only' });
+      if (!guard(req, res, json, { limiter: postIpLimiter, now: d.now() })) return;
+      const me = await requireMe(req, pi);
+      if (!guard(req, res, json, { limiter: postUidLimiter, key: 'uid:' + me.uid, maxBody: false, now: d.now() })) return;
+      const parsed = parseOptionalPayoutAddress((req.body || {}).payoutAddress);
+      if (parsed.error) return json(res, 400, { error: parsed.error });
+      if (!parsed.present) {
+        return json(res, 400, { error: 'payoutAddress required (your public Pi address starting with G, or empty to clear). Never a secret seed.' });
+      }
+      const saved = await savePayoutAddress(d.store, me.uid, parsed.address, d.now);
+      let updatedQueueItems = 0;
+      if (saved.stored && d.store.acquireLock) {
+        // Stamp under the same distributed payout lock + re-read, so
+        // this can never resurrect a record just marked manual_sent /
+        // sent by a concurrent mark or automatic attempt. If the lock
+        // is busy, skip stamping: the admin queue resolves the saved
+        // address as a fallback anyway.
+        const lock = await d.store.acquireLock('payout',
+          { ttlMs: 30000, waitMs: 3000 }).catch(() => ({ acquired: false }));
+        if (lock.acquired) {
+          try {
+            const listed = await d.store.list(queue.COLLECTION,
+              { indexName: 'uid', indexValue: String(me.uid), limit: 50 });
+            for (const listedRecord of listed.records) {
+              if (listedRecord.status !== 'pending' && listedRecord.status !== 'blocked') continue;
+              const record = (await d.store.get(queue.COLLECTION, listedRecord.id)).record;
+              if (!record || String(record.uid) !== String(me.uid)) continue;
+              if (record.status !== 'pending' && record.status !== 'blocked') continue;
+              if ((record.payoutAddress || null) === parsed.address) continue;
+              record.payoutAddress = parsed.address;
+              record.updatedAt = new Date(d.now()).toISOString();
+              const put = await d.store.put(queue.COLLECTION, record, [
+                { name: 'uid', value: record.uid },
+                { name: 'status', value: record.status },
+                { name: 'type', value: record.type },
+              ]);
+              if (put.stored) updatedQueueItems += 1;
+            }
+          } finally { await lock.release().catch(() => {}); }
+        }
+      }
+      return json(res, saved.stored ? 200 : 202, { ok: true,
+        configured: saved.configured, stored: saved.stored, code: saved.code,
+        hasPayoutAddress: Boolean(parsed.address),
+        payoutAddressMasked: maskPayoutAddress(parsed.address),
+        updatedQueueItems,
+        note: saved.stored
+          ? (parsed.address
+            ? 'Public payout address saved privately for manual payment. It is visible only to the operator admin queue — never publicly, in logs or in alerts.'
+            : 'Saved public payout address cleared.')
+          : 'Server store not configured/unavailable: address was NOT saved. Add it with your contribution/refund instead once the store is live.' });
+    } catch (e) { return fail(res, json, e); }
+  };
+}
+
 module.exports = {
   makeDatasetRequestsHandler, makeContributionsHandler,
   makeContributionApproveHandler, makeOwnRefundsHandler,
+  makePayoutAddressHandler,
   publicRequest, publicContribution, verifyFundingPayment,
   REQUESTS, CONTRIBUTIONS, DEMO_TASK_IDS,
 };

@@ -46,6 +46,18 @@
     {
       "source": "/validation-key.txt",
       "destination": "/api/validation-key"
+    },
+    {
+      "source": "/api/payout-address",
+      "destination": "/api/refunds?action=payout-address"
+    },
+    {
+      "source": "/api/admin/manual-queue",
+      "destination": "/api/admin/manual-payouts?action=manual-queue"
+    },
+    {
+      "source": "/api/admin/manual-paid",
+      "destination": "/api/admin/manual-payouts?action=manual-paid"
     }
   ]
 }

@@ -251,6 +251,10 @@ function makePayoutHandler(config, depsOverride) {
       return json(res, 400, { error: 'idempotencyKey required (8-64 chars: letters, digits, : _ -). Reuse the same key on retry so a payout can never double-send.' });
     }
     const kind = body.kind === 'refund' ? `${config.kind}_refund` : config.kind;
+    // Optional voluntary public address for manual payment (private/
+    // admin-only, stored on the queue record; never returned here).
+    const payoutAddress = require('./_address').parseOptionalPayoutAddress(body.payoutAddress);
+    if (payoutAddress.error) return json(res, 400, { error: payoutAddress.error });
     let stellar = null;
     try { stellar = require('@stellar/stellar-sdk'); } catch (e) { /* blocked payout below */ }
     const deps = depsOverride || { pi: require('./_pi').pi, stellar, env };
@@ -263,19 +267,29 @@ function makePayoutHandler(config, depsOverride) {
       type: body.kind === 'refund' ? 'refund' : 'payout', kind,
       itemId: String(itemId), paymentId: body.paymentId ? String(body.paymentId) : null,
       amount, uid: String(uid), idempotencyKey, sentCode: 'payout_sent',
+      payoutAddress: payoutAddress.address || null,
     }, () => serialized(() => executePayout({
       config, deps, input: { itemId: String(itemId), amount, uid: String(uid), idempotencyKey, kind },
     })), depsOverride && depsOverride.now);
     if (outcome.ok) {
       const result = outcome.result;
-      await require('./_admin').emitAdminAlert('payout_sent', {
-        app: config.app, amount, paymentId: result.paymentId,
-        code: 'payout_sent', network: result.network, kind,
-      }, (depsOverride && depsOverride.alertDeps) || { env }).catch(() => {});
+      const manualSent = Boolean(outcome.manualSent ||
+        (outcome.record && outcome.record.status === 'manual_sent'));
+      if (!manualSent) {
+        await require('./_admin').emitAdminAlert('payout_sent', {
+          app: config.app, amount, paymentId: result.paymentId,
+          code: 'payout_sent', network: result.network, kind,
+        }, (depsOverride && depsOverride.alertDeps) || { env }).catch(() => {});
+      }
       return json(res, 200, Object.assign({}, result, {
         ok: true, payoutSent: true, amount, alreadySent: outcome.alreadySent,
+        manualSent, paidManual: manualSent,
+        status: manualSent ? 'manual_sent' : 'sent',
         stored: outcome.stored, storeConfigured: outcome.configured,
-        queue: queue.publicQueueRecord(outcome.record),
+        queue: queue.publicQueueRecord(outcome.record, { admin: true }),
+        note: manualSent
+          ? 'Already paid manually — automatic payout is locked out and was not executed again.'
+          : undefined,
       }));
     }
     const e = outcome.error;

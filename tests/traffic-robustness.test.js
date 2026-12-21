@@ -199,7 +199,7 @@ test('payout lock: distinct payouts serialize; busy lock fails closed unexecuted
   assert.equal(after.ok, true);
 });
 
-test('queueCounts: 4 commands, actual-status counts after transitions', async () => {
+test('queueCounts: 5 commands, actual-status counts after transitions', async () => {
   const redis = fakeRedis(); const store = configuredStore(redis);
   for (let i = 0; i < 30; i++) {
     await queue.attemptQueued(store,
@@ -209,8 +209,8 @@ test('queueCounts: 4 commands, actual-status counts after transitions', async ()
   }
   redis.resetCommandCount();
   const counts = await queue.queueCounts(store);
-  assert.equal(redis.commandCount, 4);
-  assert.deepEqual(counts.counts, { total: 30, pending: 0, blocked: 30, sent: 0 });
+  assert.equal(redis.commandCount, 5);
+  assert.deepEqual(counts.counts, { total: 30, pending: 0, blocked: 30, sent: 0, manual_sent: 0 });
   assert.equal(counts.pendingAmountPi, 6);
   assert.equal(counts.truncated, false);
 });

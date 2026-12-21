@@ -69,6 +69,27 @@
     return Math.round((total + total*FEE_RATE)*10000)/10000;
   }
   function contributorPayout(payPerClip){ return Math.round(Number(payPerClip)*10000)/10000; }
+  // Voluntary PUBLIC Pi payout address for manual payment while Pi
+  // outgoing approval is blocked. Strict Stellar StrKey account id:
+  // G + 55 base32 chars, version byte + CRC16-XModem checksum. Secret
+  // seeds (S...), passphrases and malformed values are rejected; the
+  // server re-validates identically (api/_address.js) and the address
+  // is private/admin-only, never public.
+  function isValidPublicPiAddress(value){
+    if(typeof value!=='string') return false;
+    const s=value.trim();
+    if(!/^G[A-Z2-7]{55}$/.test(s)) return false;
+    const alphabet='ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+    let bits=0, acc=0; const bytes=[];
+    for(const ch of s){ const idx=alphabet.indexOf(ch); if(idx<0) return false;
+      acc=(acc<<5)|idx; bits+=5;
+      if(bits>=8){ bytes.push((acc>>>(bits-8))&0xff); bits-=8; } }
+    if(bytes.length!==35||bytes[0]!==0x30) return false;
+    let crc=0;
+    for(let i=0;i<33;i++){ crc^=bytes[i]<<8;
+      for(let j=0;j<8;j++){ crc=(crc&0x8000)?((crc<<1)^0x1021):(crc<<1); crc&=0xffff; } }
+    return bytes[33]===(crc&0xff)&&bytes[34]===((crc>>8)&0xff);
+  }
   function reputation(approved, ratingSum, ratingCount) {
     const avg = ratingCount ? ratingSum/ratingCount : 0;
     const score = Math.min(100, Math.round(approved*2 + avg*12));
@@ -178,11 +199,11 @@
       const mapped={id:(i>=0&&out[i].id)||('refund-'+(s.paymentId||s.itemId||s.id)),
         itemId:s.itemId,paymentId:s.paymentId,amount:s.amount,
         txid:s.txid||(i>=0?out[i].txid:null),
-        status:s.refundStatus||(s.status==='sent'?'refund_sent_automatic':'requested_pending_operator_payout'),
+        status:s.refundStatus||(s.status==='manual_sent'?'refund_sent_manual':s.status==='sent'?'refund_sent_automatic':'requested_pending_operator_payout'),
         queueStatus:s.status,attempts:s.attempts,code:s.code,server:true};
       if(i>=0) out[i]=Object.assign({},out[i],mapped); else out.unshift(mapped);
     }
     return out;
   }
-  return {mergeById,serverRequestToTask,mergeBoardTasks,mergeRefunds,networkSwitcher,isSandboxHost,isPiNetHost,detectPiBrowserContext,authUiState,MAINNET_PINET_HOST,TESTNET_PINET_HOST,LANGUAGES,TASK_TYPES,CONSENT_TIERS,BANNED,FEE_RATE,filterTasks,safetyCheck,validateConsent,validateSample,validateRequest,datasetCost,contributorPayout,reputation,canTransition,canDeleteLocalRequest,refundOnDelete};
+  return {mergeById,serverRequestToTask,mergeBoardTasks,mergeRefunds,networkSwitcher,isSandboxHost,isPiNetHost,detectPiBrowserContext,authUiState,MAINNET_PINET_HOST,TESTNET_PINET_HOST,LANGUAGES,TASK_TYPES,CONSENT_TIERS,BANNED,FEE_RATE,filterTasks,safetyCheck,validateConsent,validateSample,validateRequest,datasetCost,contributorPayout,isValidPublicPiAddress,reputation,canTransition,canDeleteLocalRequest,refundOnDelete};
 });

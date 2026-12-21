@@ -13,6 +13,7 @@
 // (api/_queue.js) when the store is configured; logs-only otherwise.
 function makeRefundHandler(config, depsOverride) {
   const { emitAdminAlert } = require('./_admin');
+  const { parseOptionalPayoutAddress, getSavedPayoutAddress } = require('./_address');
   const { createLimiter, guard, safeError } = require('./_guard');
   const postIpLimiter = createLimiter({ limit: 30, windowMs: 60000 });
   const postUidLimiter = createLimiter({ limit: 30, windowMs: 3600000 });
@@ -23,6 +24,11 @@ function makeRefundHandler(config, depsOverride) {
     const token = String(req.headers.authorization || '').replace(/^Bearer\s+/i, '').trim();
     if (!token || token.length > 4096) return json(res, 401, { error: 'Missing Pi access token' });
     const { itemId, paymentId, amount } = req.body || {};
+    // Voluntary public address for manual refund payment (private/
+    // admin-only). Invalid/seed values are rejected before any Pi call
+    // and never echoed.
+    const payoutAddress = parseOptionalPayoutAddress((req.body || {}).payoutAddress);
+    if (payoutAddress.error) return json(res, 400, { error: payoutAddress.error });
     // Strict id shape + URL-encoding: a crafted paymentId must never
     // traverse to a different Pi Platform API path with the server key.
     if (!/^[A-Za-z0-9_-]{1,128}$/.test(String(paymentId || '')))
@@ -65,10 +71,23 @@ function makeRefundHandler(config, depsOverride) {
       const env = (depsOverride && depsOverride.env) || deps.env || process.env;
       const store = require('./_store').storeFromDeps(depsOverride, env);
       const queue = require('./_queue');
+      // Address given now wins; else the recipient's saved voluntary
+      // address; else the one volunteered on the dataset request.
+      let queueAddress = payoutAddress.address;
+      if (!queueAddress && !payoutAddress.present && store.configured) {
+        queueAddress = await getSavedPayoutAddress(store, me.uid).catch(() => null);
+        if (!queueAddress && itemId) {
+          const request = (await store.get('requests', String(itemId))).record;
+          if (request && String(request.ownerUid) === String(me.uid)) {
+            queueAddress = parseOptionalPayoutAddress(request.refundPayoutAddress).address;
+          }
+        }
+      }
       const outcome = await queue.attemptQueued(store, {
         type: 'refund', kind: `${config.payoutKind}_refund`,
         itemId: String(itemId || paymentId), paymentId: String(paymentId),
         amount: refundAmount, uid: String(me.uid), idempotencyKey,
+        payoutAddress: queueAddress || null, // private, admin manual-pay only
         network: payment.network || null, sentCode: 'refund_sent_automatic',
       }, () => execute({
         config: { itemField: config.itemField, kind: config.payoutKind, memoLabel: config.memoLabel },
@@ -77,14 +96,22 @@ function makeRefundHandler(config, depsOverride) {
       }), depsOverride && depsOverride.now);
       if (outcome.ok) {
         const result = outcome.result;
-        await alert('refund_sent', { refundPaymentId: result.paymentId,
-          network: result.network || payment.network || null, code: 'refund_sent_automatic' });
+        const manualSent = Boolean(outcome.manualSent ||
+          (outcome.record && outcome.record.status === 'manual_sent'));
+        if (!manualSent) {
+          await alert('refund_sent', { refundPaymentId: result.paymentId,
+            network: result.network || payment.network || null, code: 'refund_sent_automatic' });
+        }
         return json(res, 200, { ok: true, verifiedPayment: true, stored: outcome.stored,
           storeConfigured: outcome.configured, refundSent: true, alreadySent: outcome.alreadySent,
-          refundStatus: 'refund_sent_automatic', paymentId, refundPaymentId: result.paymentId,
+          manualSent, paidManual: manualSent,
+          refundStatus: manualSent ? 'refund_sent_manual' : 'refund_sent_automatic',
+          paymentId, refundPaymentId: result.paymentId,
           txid: result.txid, amount: refundAmount, network: result.network || payment.network || null,
-          queue: queue.publicQueueRecord(outcome.record),
-          note: 'Refund approved and sent automatically as an App-to-User payout.' });
+          queue: queue.publicQueueRecord(outcome.record, { recipient: true }),
+          note: manualSent
+            ? 'Refund already paid manually — automatic payout is locked out and was not executed again.'
+            : 'Refund approved and sent automatically as an App-to-User payout.' });
       }
       const e = outcome.error;
       await alert('refund_pending', { code: e.code || 'automatic_refund_blocked' });
@@ -92,7 +119,7 @@ function makeRefundHandler(config, depsOverride) {
         storeConfigured: outcome.configured, refundSent: false,
         refundStatus: 'requested_pending_operator_payout', paymentId, amount: refundAmount,
         network: payment.network || null, code: e.code || 'automatic_refund_blocked',
-        queue: queue.publicQueueRecord(outcome.record),
+        queue: queue.publicQueueRecord(outcome.record, { recipient: true }),
         note: `Automatic refund approved but not sent yet: ${e.message} Tap "Approve automatic refund" to retry once the outgoing wallet is ready; retrying can never double-pay.` });
     } catch (e) { const safe = safeError(e);
       return json(res, safe.status, { error: safe.error, code: safe.code }); }
