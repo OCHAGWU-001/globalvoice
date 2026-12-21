@@ -168,7 +168,7 @@ test('queue: idempotent enqueue, attempts, blocked->sent, sent never re-executes
   assert.equal(pub.paymentId, 'pay-1'); assert.equal(pub.attempts, 2);
   assert.doesNotMatch(JSON.stringify(pub), /uid-secret|idempotencyKey/);
   const counts = await queue.queueCounts(store);
-  assert.deepEqual(counts.counts, { total: 1, pending: 0, blocked: 0, sent: 1 });
+  assert.deepEqual(counts.counts, { total: 1, pending: 0, blocked: 0, sent: 1, manual_sent: 0 });
   assert.equal(counts.pendingAmountPi, 0);
   const unconfigured = await queue.queueCounts(createStore({ env: {}, logger: { log() {} } }));
   assert.equal(unconfigured.counts, null);
@@ -391,7 +391,7 @@ test('approve: verified owner pays captured uid, blocked pending, idempotent pai
   assert.equal(res.body.alreadyPaid, true);
   assert.equal(seen.length, 2);
   const counts = await queue.queueCounts(store);
-  assert.deepEqual(counts.counts, { total: 1, pending: 0, blocked: 0, sent: 1 });
+  assert.deepEqual(counts.counts, { total: 1, pending: 0, blocked: 0, sent: 1, manual_sent: 0 });
 });
 
 test('approve: store unconfigured is pending/blocked 503, nothing sent', async () => {
@@ -473,7 +473,7 @@ test('admin status: store configured + queue counts only, no uid/records', async
   assert.equal(res.body.store.configured, true);
   assert.equal(res.body.store.provider, 'upstash-redis-rest');
   assert.equal(res.body.config.upstashStoreConfigured, true);
-  assert.deepEqual(res.body.queue.counts, { total: 1, pending: 0, blocked: 1, sent: 0 });
+  assert.deepEqual(res.body.queue.counts, { total: 1, pending: 0, blocked: 1, sent: 0, manual_sent: 0 });
   assert.equal(res.body.queue.pendingAmountPi, 2.1);
   assert.doesNotMatch(JSON.stringify(res.body), /uid-secret|test-token|fake-redis/);
 });
@@ -555,7 +555,7 @@ test('direct admin payout also writes queue record (blocked, uid server-only)', 
   assert.equal(res.body.queue.attempts, 1);
   assert.doesNotMatch(JSON.stringify(res.body), /uid-secret/);
   const counts = await queue.queueCounts(store);
-  assert.deepEqual(counts.counts, { total: 1, pending: 0, blocked: 1, sent: 0 });
+  assert.deepEqual(counts.counts, { total: 1, pending: 0, blocked: 1, sent: 0, manual_sent: 0 });
 });
 
 test('store accepts KV_REST_API_* aliases (Vercel Marketplace), UPSTASH_* wins, mixed pair works', async () => {

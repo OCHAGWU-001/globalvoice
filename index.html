@@ -66,6 +66,10 @@
     <label class="btn">Upload audio instead<input id="upload" type="file" accept="audio/*" hidden></label>
   </div>
   <audio id="playback" controls hidden></audio>
+  <label>Optional public Pi payout address (for manual payment if automatic payout is blocked)
+    <input id="payoutAddress" type="text" autocomplete="off" autocapitalize="characters" spellcheck="false" maxlength="56" placeholder="G… your PUBLIC Pi address only">
+  </label>
+  <p class="muted">Voluntary. Public address only (starts with G) — <strong>never</strong> your secret seed (S…), passphrase or password. It is stored privately, shown only to the operator's admin queue, and never published, logged or alerted.</p>
   <button id="submitSample" class="btn primary" disabled>Submit sample for review</button>
   <p id="recMsg" class="muted" aria-live="polite"></p>
 </section>
@@ -84,6 +88,10 @@
     </div>
     <label><input type="checkbox" name="noIdentify"> We will never identify speakers or build voiceprints.</label>
     <label><input type="checkbox" name="noCloning"> We will never clone or impersonate any voice.</label>
+    <label>Optional public Pi address for a manual refund payment if automatic payout is blocked
+      <input name="refundPayoutAddress" type="text" autocomplete="off" autocapitalize="characters" spellcheck="false" maxlength="56" placeholder="G… your PUBLIC Pi address only">
+    </label>
+    <p class="muted">Voluntary. Public address only (starts with G) — <strong>never</strong> your secret seed (S…), passphrase or password. Stored privately for the operator's admin queue only; never published, logged or alerted.</p>
     <p id="costNote" class="muted"></p>
     <button class="btn primary" type="submit">Fund dataset with Pi</button>
     <p id="reqMsg" class="muted" aria-live="polite"></p>
@@ -94,6 +102,12 @@
   <h2>Your voice profile</h2>
   <p id="profileText">Sign in with Pi to see your approved clips, reputation and Pi earnings. Demo profile: <strong>New Pioneer</strong> · 0 approved clips · 0 Pi earned.</p>
   <p class="muted">Reputation grows with approved clips and ratings: New Pioneer → Verified Starter → Rising Voice → Trusted Voice.</p>
+  <label>Optional public Pi payout address (manual payment for pending clip payouts/refunds)
+    <input id="profilePayoutAddress" type="text" autocomplete="off" autocapitalize="characters" spellcheck="false" maxlength="56" placeholder="G… your PUBLIC Pi address only">
+  </label>
+  <p class="muted">Voluntary. Public address only (starts with G) — <strong>never</strong> your secret seed (S…), passphrase or password. Saved privately against your Pi account for the operator's admin queue only; never published, logged or alerted. Leave empty and save to clear it.</p>
+  <button id="savePayoutAddress" class="btn" type="button">Save public payout address</button>
+  <p id="payoutAddressMsg" class="muted" aria-live="polite"></p>
 </section>
 
 <section class="panel safety">
