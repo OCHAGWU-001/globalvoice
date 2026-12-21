@@ -12,7 +12,7 @@ test('dataset funding re-authenticates when Pi is present but token is missing',
 
 test('demo dataset path is only for outside Pi Browser',()=>{
   assert.doesNotMatch(app,/DEMO \|\| !user/);
-  assert.match(app,/if \(!window\.Pi\)\{[\s\S]*?DEMO: dataset request/);
+  assert.match(app,/if \(!inPiBrowser\)\{[\s\S]*?DEMO: dataset request/);
 });
 
 test('auth failure blocks dataset funding instead of simulating',()=>{

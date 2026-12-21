@@ -95,18 +95,50 @@
     if(r.status==='funded') return {eligible:true, refundNeeded:true, amount, paymentId:null, txid:null, status:'requested_payment_unverified', label:'Refund requested — no payment record on this device; the operator must verify the original payment before paying.'};
     return {eligible:true, refundNeeded:false, amount:0, status:'no_refund_no_payment', label:'No Pi payment was recorded for this request, so no refund is needed.'};
   }
-  // Pi Testnet sandbox detection: staging/sandbox hostnames, localhost, or ?sandbox.
-  // Production hostnames contain none of these markers and stay sandbox:false.
+  // Exact PiNet app registrations: network is set by the app/domain opened.
+  // The Testnet PiNet hostname contains neither "sandbox" nor "staging", so
+  // substring-only detection wrongly initialised it as Mainnet.
+  const MAINNET_PINET_HOST='globalvoiceforpi1480.pinet.com';
+  const TESTNET_PINET_HOST='globalvoiceforpi3410.pinet.com';
+  const SANDBOX_HOST='globalvoice-sandbox.vercel.app';
+  const MAINNET_APP_URL='https://'+MAINNET_PINET_HOST;
+  const TESTNET_APP_URL='https://'+TESTNET_PINET_HOST;
   function isSandboxHost(hostname, search){
     const h=String(hostname||'').toLowerCase();
+    if(h===TESTNET_PINET_HOST||h===SANDBOX_HOST) return true;
+    if(h===MAINNET_PINET_HOST) return false;
     return h==='localhost'||h==='127.0.0.1'||h.includes('sandbox')||h.includes('staging')||new URLSearchParams(search||'').has('sandbox');
   }
-  const MAINNET_APP_URL='https://globalvoiceforpi1480.pinet.com';
-  const TESTNET_APP_URL='https://globalvoiceforpi3410.pinet.com';
+  function isPiNetHost(hostname){
+    const h=String(hostname||'').toLowerCase();
+    return h==='pinet.com'||h.endsWith('.pinet.com');
+  }
+  // window.Pi exists wherever the SDK script loaded, including Chrome, so it
+  // is NOT proof of Pi Browser. PiNet serves the app in an iframe: the frame
+  // hostname is Vercel while an ancestor origin / referrer is *.pinet.com.
+  function detectPiBrowserContext(ctx){
+    ctx=ctx||{};
+    if(isPiNetHost(ctx.hostname)) return true;
+    const ancestors=ctx.ancestorOrigins||[];
+    for(const origin of ancestors){ try{ if(isPiNetHost(new URL(origin).hostname)) return true; }catch(e){} }
+    try{ if(ctx.referrer&&isPiNetHost(new URL(ctx.referrer).hostname)) return true; }catch(e){}
+    return /pibrowser|pi browser/i.test(String(ctx.userAgent||''));
+  }
   function networkSwitcher(sandbox){
     return sandbox
-      ? {network:'Testnet',label:'🧪 Testnet staging — free test Pi only, no real Pi moves here.',linkText:'Open Mainnet app',href:MAINNET_APP_URL,signInLabel:'Sign in with Pi (Testnet web)'}
-      : {network:'Mainnet',label:'🟣 Mainnet — real Pi moves here.',linkText:'Open Testnet staging',href:TESTNET_APP_URL,signInLabel:'Sign in with Pi (Mainnet web)'};
+      ? {network:'Testnet',label:'🧪 Testnet staging — free test Pi only, no real Pi moves here.',linkText:'Open Mainnet app',href:MAINNET_APP_URL,target:'_top',signInLabel:'Sign in with Pi (Testnet web)'}
+      : {network:'Mainnet',label:'🟣 Mainnet — real Pi moves here.',linkText:'Open Testnet staging',href:TESTNET_APP_URL,target:'_top',signInLabel:'Sign in with Pi (Mainnet web)'};
   }
-  return {networkSwitcher,isSandboxHost,LANGUAGES,TASK_TYPES,CONSENT_TIERS,BANNED,FEE_RATE,filterTasks,safetyCheck,validateConsent,validateSample,validateRequest,datasetCost,contributorPayout,reputation,canTransition,canDeleteLocalRequest,refundOnDelete};
+  // A username restored from localStorage is only a saved label, never a
+  // verified session. Web OAuth is unsupported inside Pi Browser, so hide it
+  // there and show only the SDK sign-in; in a regular browser show web OAuth.
+  function authUiState(opts){
+    opts=opts||{};
+    const network=opts.sandbox?'Testnet':'Mainnet';
+    if(opts.verifiedUsername) return {authLabel:'@'+opts.verifiedUsername,showWebSignIn:false,banner:'Signed in with Pi ✓ '+network+(opts.sandbox?' — free test Pi only.':' — real Pi payments enabled in Pi Browser.')};
+    const authLabel=opts.savedUsername?'Saved @'+opts.savedUsername+' — tap to sign in':'Sign in with Pi ('+network+')';
+    if(opts.inPiBrowser) return {authLabel,showWebSignIn:false,banner:'Inside Pi Browser ('+network+') — tap Sign in with Pi to verify your account.'+(opts.savedUsername?' Saved username is not signed in yet.':'')};
+    return {authLabel,showWebSignIn:true,banner:'Regular browser ('+network+') — demo flow here; use Sign in with Pi ('+network+' web), or open the app in Pi Browser for payments.'};
+  }
+  return {networkSwitcher,isSandboxHost,isPiNetHost,detectPiBrowserContext,authUiState,MAINNET_PINET_HOST,TESTNET_PINET_HOST,LANGUAGES,TASK_TYPES,CONSENT_TIERS,BANNED,FEE_RATE,filterTasks,safetyCheck,validateConsent,validateSample,validateRequest,datasetCost,contributorPayout,reputation,canTransition,canDeleteLocalRequest,refundOnDelete};
 });
