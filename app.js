@@ -3,6 +3,27 @@
   const $ = id => document.getElementById(id);
   const DEMO = !window.Pi;
   let user = null, accessToken = null, piInitPromise = null, currentTask = null, audioBlob = null, audioSeconds = 0;
+  let myRequests = [];
+  try{ myRequests = JSON.parse(localStorage.getItem('gv_requests')||'[]'); if(!Array.isArray(myRequests)) myRequests=[]; }catch(e){ myRequests=[]; }
+  const esc = s => String(s||'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+  const saveRequests = () => localStorage.setItem('gv_requests', JSON.stringify(myRequests));
+  function renderMyRequests(){
+    let box=$('myRequests');
+    if(!box){ box=document.createElement('div'); box.id='myRequests'; $('reqForm').after(box); }
+    const mine=myRequests.filter(r=>L.canDeleteLocalRequest(r,user?.username));
+    box.innerHTML = mine.length ? '<h3>My local dataset requests</h3>' + mine.map(r=>`<article class="card"><h3>${esc(r.title)}</h3><p class="muted">${esc(r.language)} · ${esc(r.type)} · ${Number(r.clips)||0} clips · ${esc(r.status||'saved')}</p><button class="btn small ghost" data-delete-request="${esc(r.id)}">Delete local request</button></article>`).join('') : '';
+    box.querySelectorAll('[data-delete-request]').forEach(b=>b.onclick=()=>{
+      const r=myRequests.find(x=>x.id===b.dataset.deleteRequest);
+      if(!L.canDeleteLocalRequest(r,user?.username)) return;
+      if(!confirm(`Delete “${r.title}” from this device? This does not refund or cancel any Pi payment already made.`)) return;
+      myRequests=myRequests.filter(x=>x.id!==r.id); saveRequests(); renderMyRequests();
+      $('reqMsg').textContent='Local dataset request deleted from this device.';
+    });
+  }
+  function saveLocalRequest(f,status){
+    myRequests.unshift({id:'req-'+Date.now(),title:f.title,language:f.language,type:f.type,clips:Number(f.clips),payPerClip:Number(f.payPerClip),owner:user?.username||null,status,created:new Date().toISOString()});
+    saveRequests(); renderMyRequests();
+  }
 
   const tasks = [
     {id:'gv1',title:'Pidgin market haggling',prompt:'“How much be dis tomato? Abeg reduce am small, I be regular customer.” Talk am like real market.',language:'Nigerian Pidgin',type:'Market & prices',region:'Lagos, Nigeria',pay:0.2,status:'open',demo:true},
@@ -167,7 +188,8 @@
     if (!v.ok){ $('reqMsg').textContent = '⚠️ ' + v.errors.join(' '); return; }
     const amount = L.datasetCost(f.clips, f.payPerClip);
     if (!window.Pi){
-      $('reqMsg').textContent = `✅ DEMO: dataset request validated. In Pi Browser this funds ${amount} Pi via Pi payment; clips then open to verified Pioneers.`;
+      saveLocalRequest(f,'demo saved');
+      $('reqMsg').textContent = `✅ DEMO: dataset request validated and saved locally. In Pi Browser this funds ${amount} Pi via Pi payment; clips then open to verified Pioneers.`;
       return;
     }
     if (!await ensurePiAuth()){
@@ -176,10 +198,12 @@
     }
     try{
       await fundDataset(amount, f);
-      $('reqMsg').textContent = '✅ Dataset funded with Pi. Voice tasks will open to Pioneers.';
+      saveLocalRequest(f,'funded');
+      $('reqMsg').textContent = '✅ Dataset funded with Pi and saved locally. Voice tasks will open to Pioneers.';
     }catch(err){ $('reqMsg').textContent = '⚠️ '+(err.message || 'Payment failed — dataset not funded.'); }
   };
 
+  renderMyRequests();
   if(L.isSandboxHost(location.hostname, location.search)){document.title='[TESTNET] '+document.title;const b=document.createElement('div');b.textContent='🧪 Pi Testnet staging — free test Pi only, no real Pi moves here.';b.style.cssText='background:#7c3aed;color:#fff;text-align:center;padding:8px;font-weight:700';document.body.prepend(b);}
   // Pi auth
   $('authBtn').onclick = async () => {
