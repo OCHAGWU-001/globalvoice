@@ -101,5 +101,12 @@
     const h=String(hostname||'').toLowerCase();
     return h==='localhost'||h==='127.0.0.1'||h.includes('sandbox')||h.includes('staging')||new URLSearchParams(search||'').has('sandbox');
   }
-  return {isSandboxHost,LANGUAGES,TASK_TYPES,CONSENT_TIERS,BANNED,FEE_RATE,filterTasks,safetyCheck,validateConsent,validateSample,validateRequest,datasetCost,contributorPayout,reputation,canTransition,canDeleteLocalRequest,refundOnDelete};
+  const MAINNET_APP_URL='https://globalvoiceforpi1480.pinet.com';
+  const TESTNET_APP_URL='https://globalvoiceforpi3410.pinet.com';
+  function networkSwitcher(sandbox){
+    return sandbox
+      ? {network:'Testnet',label:'🧪 Testnet staging — free test Pi only, no real Pi moves here.',linkText:'Open Mainnet app',href:MAINNET_APP_URL,signInLabel:'Sign in with Pi (Testnet web)'}
+      : {network:'Mainnet',label:'🟣 Mainnet — real Pi moves here.',linkText:'Open Testnet staging',href:TESTNET_APP_URL,signInLabel:'Sign in with Pi (Mainnet web)'};
+  }
+  return {networkSwitcher,isSandboxHost,LANGUAGES,TASK_TYPES,CONSENT_TIERS,BANNED,FEE_RATE,filterTasks,safetyCheck,validateConsent,validateSample,validateRequest,datasetCost,contributorPayout,reputation,canTransition,canDeleteLocalRequest,refundOnDelete};
 });
