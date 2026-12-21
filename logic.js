@@ -82,11 +82,24 @@
     if(r.owner && username && r.owner!==username) return false;
     return true;
   }
+
+  // Refund-on-delete: deleting a funded dataset request requests a refund of
+  // the funded amount. Pi has no automatic reversal — a real refund is a
+  // separate App-to-User payout by the operator from the outgoing app
+  // wallet. This only classifies the request; never claim it is sent.
+  function refundOnDelete(r, username){
+    if(!canDeleteLocalRequest(r, username)) return {eligible:false, refundNeeded:false, amount:0, status:'not_eligible', label:'Only your own local dataset request can be deleted with a refund request.'};
+    const amount = Number(r.funding&&r.funding.amount) || datasetCost(r.clips, r.payPerClip);
+    if(r.status==='demo saved' || (r.funding&&r.funding.demo)) return {eligible:true, refundNeeded:false, amount:0, status:'no_refund_demo', label:'Demo request — no real Pi was paid, so no refund is needed.'};
+    if(r.funding&&r.funding.paymentId) return {eligible:true, refundNeeded:true, amount, paymentId:r.funding.paymentId, txid:r.funding.txid||null, status:'requested_pending_operator_payout', label:'Refund requested — pending operator payout. Not sent yet.'};
+    if(r.status==='funded') return {eligible:true, refundNeeded:true, amount, paymentId:null, txid:null, status:'requested_payment_unverified', label:'Refund requested — no payment record on this device; the operator must verify the original payment before paying.'};
+    return {eligible:true, refundNeeded:false, amount:0, status:'no_refund_no_payment', label:'No Pi payment was recorded for this request, so no refund is needed.'};
+  }
   // Pi Testnet sandbox detection: staging/sandbox hostnames, localhost, or ?sandbox.
   // Production hostnames contain none of these markers and stay sandbox:false.
   function isSandboxHost(hostname, search){
     const h=String(hostname||'').toLowerCase();
     return h==='localhost'||h==='127.0.0.1'||h.includes('sandbox')||h.includes('staging')||new URLSearchParams(search||'').has('sandbox');
   }
-  return {isSandboxHost,LANGUAGES,TASK_TYPES,CONSENT_TIERS,BANNED,FEE_RATE,filterTasks,safetyCheck,validateConsent,validateSample,validateRequest,datasetCost,contributorPayout,reputation,canTransition,canDeleteLocalRequest};
+  return {isSandboxHost,LANGUAGES,TASK_TYPES,CONSENT_TIERS,BANNED,FEE_RATE,filterTasks,safetyCheck,validateConsent,validateSample,validateRequest,datasetCost,contributorPayout,reputation,canTransition,canDeleteLocalRequest,refundOnDelete};
 });

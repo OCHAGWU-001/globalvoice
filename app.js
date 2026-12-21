@@ -7,21 +7,44 @@
   try{ myRequests = JSON.parse(localStorage.getItem('gv_requests')||'[]'); if(!Array.isArray(myRequests)) myRequests=[]; }catch(e){ myRequests=[]; }
   const esc = s => String(s||'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
   const saveRequests = () => localStorage.setItem('gv_requests', JSON.stringify(myRequests));
+  let refundRequests = [];
+  try{ refundRequests = JSON.parse(localStorage.getItem('gv_refund_requests')||'[]'); if(!Array.isArray(refundRequests)) refundRequests=[]; }catch(e){ refundRequests=[]; }
+  const saveRefunds = () => localStorage.setItem('gv_refund_requests', JSON.stringify(refundRequests));
+  const REFUND_LABELS={requested_pending_operator_payout:'Refund requested — pending operator payout. Not sent yet.',requested_payment_unverified:'Refund requested — operator must verify the original payment first. Not sent yet.',no_refund_demo:'Demo — no real Pi paid, no refund needed.',no_refund_no_payment:'No Pi payment recorded, no refund needed.'};
   function renderMyRequests(){
     let box=$('myRequests');
     if(!box){ box=document.createElement('div'); box.id='myRequests'; $('reqForm').after(box); }
     const mine=myRequests.filter(r=>L.canDeleteLocalRequest(r,user?.username));
-    box.innerHTML = mine.length ? '<h3>My local dataset requests</h3>' + mine.map(r=>`<article class="card"><h3>${esc(r.title)}</h3><p class="muted">${esc(r.language)} · ${esc(r.type)} · ${Number(r.clips)||0} clips · ${esc(r.status||'saved')}</p><button class="btn small ghost" data-delete-request="${esc(r.id)}">Delete local request</button></article>`).join('') : '';
-    box.querySelectorAll('[data-delete-request]').forEach(b=>b.onclick=()=>{
+    const refundsHtml=refundRequests.length ? '<h3>My refund requests</h3>' + refundRequests.map(r=>`<p class="muted">“${esc(r.title)}” · ${r.amount} Pi · ${esc(REFUND_LABELS[r.status]||r.status)}</p>`).join('') : '';
+    box.innerHTML = (mine.length ? '<h3>My local dataset requests</h3>' + mine.map(r=>`<article class="card"><h3>${esc(r.title)}</h3><p class="muted">${esc(r.language)} · ${esc(r.type)} · ${Number(r.clips)||0} clips · ${esc(r.status||'saved')}</p><button class="btn small ghost" data-delete-request="${esc(r.id)}">Delete local request</button></article>`).join('') : '') + refundsHtml;
+    box.querySelectorAll('[data-delete-request]').forEach(b=>b.onclick=async ()=>{
       const r=myRequests.find(x=>x.id===b.dataset.deleteRequest);
-      if(!L.canDeleteLocalRequest(r,user?.username)) return;
-      if(!confirm(`Delete “${r.title}” from this device? This does not refund or cancel any Pi payment already made.`)) return;
+      const refund=L.refundOnDelete(r,user?.username);
+      if(!refund.eligible) return;
+      const ask=refund.refundNeeded
+        ? `Delete “${r.title}” and request a refund of ${refund.amount} Pi? The refund is NOT instant and NOT automatic: it is paid back separately by the operator from the app outgoing wallet after checking your original payment. Pi network fees already paid cannot be returned.`
+        : `Delete “${r.title}” from this device? ${refund.label}`;
+      if(!confirm(ask)) return;
+      let status=refund.status;
+      if(refund.refundNeeded && refund.paymentId && window.Pi){
+        if(!await ensurePiAuth()){ $('reqMsg').textContent='Pi sign-in is required to request this refund. Request not deleted.'; return; }
+        try{
+          const res=await fetch('/api/payments/refund-request',{method:'POST',headers:{'Content-Type':'application/json',Authorization:'Bearer '+accessToken},body:JSON.stringify({itemId:r.id,paymentId:refund.paymentId,amount:refund.amount})});
+          if(res.ok){ const data=await res.json(); status=data.refundStatus||status; }
+          else if([400,401,403].includes(res.status)){ const data=await res.json().catch(()=>({})); $('reqMsg').textContent='Refund request rejected: '+(data.error||res.status)+'. Request not deleted.'; return; }
+          else status='requested_payment_unverified';
+        }catch(e){ status='requested_payment_unverified'; }
+      }
+      if(refund.refundNeeded && !refundRequests.some(x=>x.itemId===r.id||(refund.paymentId&&x.paymentId===refund.paymentId))){
+        refundRequests.unshift({id:'refund-'+Date.now(),itemId:r.id,title:r.title,amount:refund.amount,paymentId:refund.paymentId,txid:refund.txid,status,createdAt:new Date().toISOString()});
+        saveRefunds();
+      }
       myRequests=myRequests.filter(x=>x.id!==r.id); saveRequests(); renderMyRequests();
-      $('reqMsg').textContent='Local dataset request deleted from this device.';
+      $('reqMsg').textContent=refund.refundNeeded?`Dataset request deleted. ${REFUND_LABELS[status]||status}`:'Local dataset request deleted from this device.';
     });
   }
-  function saveLocalRequest(f,status){
-    myRequests.unshift({id:'req-'+Date.now(),title:f.title,language:f.language,type:f.type,clips:Number(f.clips),payPerClip:Number(f.payPerClip),owner:user?.username||null,status,created:new Date().toISOString()});
+  function saveLocalRequest(f,status,funding,requestId){
+    myRequests.unshift({id:requestId||('req-'+Date.now()),title:f.title,language:f.language,type:f.type,clips:Number(f.clips),payPerClip:Number(f.payPerClip),owner:user?.username||null,status,funding:funding||null,created:new Date().toISOString()});
     saveRequests(); renderMyRequests();
   }
 
@@ -151,10 +174,10 @@
       return true;
     }catch(e){ accessToken=null; user=null; console.warn('Pi authenticate',e); return false; }
   }
-  function fundDataset(amount, f){
+  function fundDataset(amount, f, requestId){
     return new Promise((resolve,reject)=>{
       window.Pi.createPayment(
-        {amount, memo:`GlobalVoice dataset: ${f.title}`.slice(0,120), metadata:{kind:'dataset_funding',language:f.language,clips:Number(f.clips)}},
+        {amount, memo:`GlobalVoice dataset: ${f.title}`.slice(0,120), metadata:{kind:'dataset_funding',requestId,language:f.language,clips:Number(f.clips)}},
         { onReadyForServerApproval: async id => {
             try{
               const res = await fetch('/api/payments/approve',{method:'POST',headers:{'Content-Type':'application/json',Authorization:'Bearer '+accessToken},body:JSON.stringify({paymentId:id})});
@@ -165,7 +188,7 @@
             try{
               const res = await fetch('/api/payments/complete',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({paymentId:id,txid})});
               if(!res.ok) throw new Error('Server completion failed ('+res.status+')');
-              resolve(true);
+              resolve({ok:true,paymentId:id,txid,amount,network:L.isSandboxHost(location.hostname, location.search)?'testnet':'mainnet'});
             }catch(err){ reject(err); }
           },
           onCancel: () => reject(new Error('Payment cancelled — nothing charged.')),
@@ -188,7 +211,7 @@
     if (!v.ok){ $('reqMsg').textContent = '⚠️ ' + v.errors.join(' '); return; }
     const amount = L.datasetCost(f.clips, f.payPerClip);
     if (!window.Pi){
-      saveLocalRequest(f,'demo saved');
+      saveLocalRequest(f,'demo saved',{ok:true,demo:true,amount});
       $('reqMsg').textContent = `✅ DEMO: dataset request validated and saved locally. In Pi Browser this funds ${amount} Pi via Pi payment; clips then open to verified Pioneers.`;
       return;
     }
@@ -197,8 +220,9 @@
       return;
     }
     try{
-      await fundDataset(amount, f);
-      saveLocalRequest(f,'funded');
+      const requestId='req-'+Date.now();
+      const funding=await fundDataset(amount, f, requestId);
+      saveLocalRequest(f,'funded',funding,requestId);
       $('reqMsg').textContent = '✅ Dataset funded with Pi and saved locally. Voice tasks will open to Pioneers.';
     }catch(err){ $('reqMsg').textContent = '⚠️ '+(err.message || 'Payment failed — dataset not funded.'); }
   };

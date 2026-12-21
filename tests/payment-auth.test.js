@@ -20,8 +20,8 @@ test('auth failure blocks dataset funding instead of simulating',()=>{
 });
 
 test('funded message waits for server completion, cancel/error reject',()=>{
-  assert.match(app,/await fundDataset\(amount, f\);[\s\S]*?Dataset funded with Pi/);
-  assert.match(app,/onReadyForServerCompletion:[\s\S]*?resolve\(true\)/);
+  assert.match(app,/await fundDataset\(amount, f, requestId\);[\s\S]*?Dataset funded with Pi/);
+  assert.match(app,/onReadyForServerCompletion:[\s\S]*?resolve\(\{ok:true,paymentId:id,txid,amount/);
   assert.match(app,/onCancel: \(\) => reject/);
   assert.match(app,/if\(!res\.ok\) throw new Error\('Server approval failed/);
 });
