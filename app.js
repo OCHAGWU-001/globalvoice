@@ -154,10 +154,16 @@
   }
   async function onIncompletePayment(payment){
     if(payment?.transaction?.txid){
-      await fetch('/api/payments/complete',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({paymentId:payment.identifier,txid:payment.transaction.txid})}).catch(()=>{});
+      await paymentPost('/api/payments/complete',{paymentId:payment.identifier,txid:payment.transaction.txid}).catch(()=>{});
     }
   }
-  async function ensurePiAuth(){
+  let authInFlight=null;
+async function ensurePiAuth(){
+  if(authInFlight) return authInFlight;
+  authInFlight=ensurePiAuthOnce().finally(()=>{authInFlight=null;});
+  return authInFlight;
+}
+async function ensurePiAuthOnce(){
     if(!window.Pi) return false;
     if(accessToken && user) return true;
     if(!await initPi()) return false;
@@ -174,25 +180,68 @@
       return true;
     }catch(e){ accessToken=null; user=null; console.warn('Pi authenticate',e); return false; }
   }
-  function fundDataset(amount, f, requestId){
+  // Payment smoothness: Pi SDK retries approval/completion callbacks roughly
+// every 10s on failure, so server calls must be retry-safe and a transient
+// failure must never settle the funding promise while the Pi overlay is
+// still open (the user could still pay and lose the item).
+let paymentInFlight=false;
+async function paymentPost(path,body){
+  const retryable=[408,425,429,500,502,503,504];
+  let lastErr=null;
+  for(let attempt=0;attempt<3;attempt++){
+    try{
+      const ctrl=typeof AbortController!=='undefined'?new AbortController():null;
+      const timer=ctrl?setTimeout(()=>ctrl.abort(),10000):null;
+      let res;
+      try{
+        res=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json',...(accessToken?{Authorization:`Bearer ${accessToken}`}:{})},body:JSON.stringify(body),signal:ctrl?ctrl.signal:undefined});
+      }finally{ if(timer)clearTimeout(timer); }
+      if(res.ok) return res;
+      const err=new Error('Server approval/completion failed ('+res.status+')'); err.status=res.status;
+      if(!retryable.includes(res.status)) throw err;
+      lastErr=err;
+    }catch(e){
+      if(e&&e.status&&!retryable.includes(e.status)) throw e;
+      lastErr=e;
+    }
+    if(attempt<2) await new Promise(r=>setTimeout(r,attempt?1500:600));
+  }
+  throw lastErr||new Error('Payment server call failed');
+}
+function fundDataset(amount, f, requestId){
+    if(paymentInFlight) return Promise.reject(new Error('A Pi payment is already in progress — finish or cancel it first.'));
+    paymentInFlight=true;
     return new Promise((resolve,reject)=>{
-      window.Pi.createPayment(
-        {amount, memo:`GlobalVoice dataset: ${f.title}`.slice(0,120), metadata:{kind:'dataset_funding',requestId,language:f.language,clips:Number(f.clips)}},
-        { onReadyForServerApproval: async id => {
-            try{
-              const res = await fetch('/api/payments/approve',{method:'POST',headers:{'Content-Type':'application/json',Authorization:'Bearer '+accessToken},body:JSON.stringify({paymentId:id})});
-              if(!res.ok) throw new Error('Server approval failed ('+res.status+')');
-            }catch(err){ reject(err); }
-          },
-          onReadyForServerCompletion: async (id,txid) => {
-            try{
-              const res = await fetch('/api/payments/complete',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({paymentId:id,txid})});
-              if(!res.ok) throw new Error('Server completion failed ('+res.status+')');
-              resolve({ok:true,paymentId:id,txid,amount,network:L.isSandboxHost(location.hostname, location.search)?'testnet':'mainnet'});
-            }catch(err){ reject(err); }
-          },
-          onCancel: () => reject(new Error('Payment cancelled — nothing charged.')),
-          onError: err => reject(err instanceof Error ? err : new Error(String(err))) });
+      let settled=false, txidSeen=null;
+      const settle=(fn,val)=>{ if(settled) return; settled=true; paymentInFlight=false; fn(val); };
+      const network=L.isSandboxHost(location.hostname, location.search)?'testnet':'mainnet';
+      const paidPending=(id,txid)=>settle(resolve,{ok:true,paymentId:id,txid,amount,network,completionPending:true});
+      try{
+        window.Pi.createPayment(
+          {amount, memo:`GlobalVoice dataset: ${f.title}`.slice(0,120), metadata:{kind:'dataset_funding',requestId,language:f.language,clips:Number(f.clips)}},
+          { onReadyForServerApproval: async id => {
+              // Never settle here: SDK retries ~every 10s, user may still pay.
+              try{ await paymentPost('/api/payments/approve',{paymentId:id}); }
+              catch(err){ console.error('approval pending',err); }
+            },
+            onReadyForServerCompletion: async (id,txid) => {
+              txidSeen=txid;
+              try{
+                await paymentPost('/api/payments/complete',{paymentId:id,txid});
+                settle(resolve,{ok:true,paymentId:id,txid,amount,network});
+              }catch(err){
+                // Pi already moved on-chain: keep the request saved.
+                console.error('completion pending',err);
+                paidPending(id,txid);
+              }
+            },
+            onCancel: id => { if(txidSeen) return paidPending(id,txidSeen); settle(reject,new Error('Payment cancelled — nothing charged.')); },
+            onError: (err,payment) => {
+              const txid=payment&&payment.transaction&&payment.transaction.txid;
+              if(txid) return paidPending(payment.identifier,txid);
+              settle(reject,err instanceof Error ? err : new Error('Payment error — nothing was charged. Please try again.'));
+            } });
+      }catch(err){ settle(reject,err); }
     });
   }
 
@@ -205,6 +254,9 @@
   $('reqForm').addEventListener('input', updateCost); updateCost();
   $('reqForm').onsubmit = async e => {
     e.preventDefault();
+    const btn=e.target.querySelector('[type="submit"]'); if(btn&&btn.disabled) return;
+    if(btn){btn.disabled=true;btn.textContent='Processing…';}
+    try{
     const f = Object.fromEntries(new FormData(e.target).entries());
     f.noIdentify = !!f.noIdentify; f.noCloning = !!f.noCloning;
     const v = L.validateRequest(f);
@@ -223,8 +275,9 @@
       const requestId='req-'+Date.now();
       const funding=await fundDataset(amount, f, requestId);
       saveLocalRequest(f,'funded',funding,requestId);
-      $('reqMsg').textContent = '✅ Dataset funded with Pi and saved locally. Voice tasks will open to Pioneers.';
+      $('reqMsg').textContent = funding.completionPending ? '✅ Pi paid and dataset saved locally. Confirmation still syncing with Pi.' : '✅ Dataset funded with Pi and saved locally. Voice tasks will open to Pioneers.';
     }catch(err){ $('reqMsg').textContent = '⚠️ '+(err.message || 'Payment failed — dataset not funded.'); }
+    }finally{ if(btn){btn.disabled=false;btn.textContent='Fund dataset with Pi';} }
   };
 
   renderMyRequests();
